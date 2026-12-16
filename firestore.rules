@@ -1,0 +1,323 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isVerifiedUser() && request.auth.uid == ownerId;
+    }
+
+    function isValidBotProfile(data, ownerId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'botName',
+        'productName',
+        'welcomeMessage',
+        'replyLanguage',
+        'salesTone',
+        'ownerPersona',
+        'discountPolicy',
+        'upiId',
+        'paymentInstructions',
+        'appDownloadUrl',
+        'appDeliveryMessage',
+        'ownerTelegramHandle',
+        'guardrails',
+        'trainingNotes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'botName',
+        'productName',
+        'welcomeMessage',
+        'replyLanguage',
+        'salesTone',
+        'ownerPersona',
+        'discountPolicy',
+        'upiId',
+        'paymentInstructions',
+        'appDownloadUrl',
+        'appDeliveryMessage',
+        'ownerTelegramHandle',
+        'guardrails',
+        'trainingNotes',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == ownerId
+      && data.botName is string && data.botName.size() >= 1 && data.botName.size() <= 80
+      && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 100
+      && data.welcomeMessage is string && data.welcomeMessage.size() >= 1 && data.welcomeMessage.size() <= 1000
+      && data.replyLanguage is string && data.replyLanguage in ['hinglish', 'hindi', 'english']
+      && data.salesTone is string && data.salesTone in ['friendly', 'professional', 'direct']
+      && data.ownerPersona is string && data.ownerPersona.size() <= 800
+      && data.discountPolicy is string && data.discountPolicy.size() <= 500
+      && data.upiId is string && data.upiId.size() <= 100
+      && data.paymentInstructions is string && data.paymentInstructions.size() >= 1 && data.paymentInstructions.size() <= 800
+      && data.appDownloadUrl is string && data.appDownloadUrl.size() <= 300
+      && data.appDeliveryMessage is string && data.appDeliveryMessage.size() >= 1 && data.appDeliveryMessage.size() <= 1000
+      && data.ownerTelegramHandle is string && data.ownerTelegramHandle.size() >= 1 && data.ownerTelegramHandle.size() <= 64
+      && data.guardrails is string && data.guardrails.size() <= 800
+      && data.trainingNotes is string && data.trainingNotes.size() <= 2000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPricingPlan(data, ownerId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'title',
+        'targetAudience',
+        'duration',
+        'priceInr',
+        'features',
+        'highlighted',
+        'active',
+        'sortOrder',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'title',
+        'targetAudience',
+        'duration',
+        'priceInr',
+        'features',
+        'highlighted',
+        'active',
+        'sortOrder',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == ownerId
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+      && data.targetAudience is string && data.targetAudience.size() >= 1 && data.targetAudience.size() <= 100
+      && data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 40
+      && data.priceInr is number && data.priceInr >= 0 && data.priceInr <= 10000000
+      && data.features is list && data.features.size() <= 8 && (data.features.size() == 0 || (data.features[0] is string && data.features[0].size() <= 140))
+      && data.highlighted is bool
+      && data.active is bool
+      && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerDoubt(data, ownerId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'category',
+        'question',
+        'answer',
+        'active',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'category',
+        'question',
+        'answer',
+        'active',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == ownerId
+      && data.category is string && data.category in ['working', 'accuracy', 'payment', 'setup', 'trust']
+      && data.question is string && data.question.size() >= 1 && data.question.size() <= 240
+      && data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 1200
+      && data.active is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerLead(data, ownerId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'customerName',
+        'customerHandle',
+        'channel',
+        'interestedPlan',
+        'status',
+        'lastMessage',
+        'messageCount',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'customerName',
+        'customerHandle',
+        'channel',
+        'interestedPlan',
+        'status',
+        'lastMessage',
+        'messageCount',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == ownerId
+      && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 80
+      && data.customerHandle is string && data.customerHandle.size() >= 1 && data.customerHandle.size() <= 80
+      && data.channel is string && data.channel in ['telegram', 'simulator']
+      && data.interestedPlan is string && data.interestedPlan.size() <= 80
+      && data.status is string && data.status in ['new', 'doubt_resolved', 'ready_to_buy', 'payment_pending', 'approved', 'closed']
+      && data.lastMessage is string && data.lastMessage.size() >= 1 && data.lastMessage.size() <= 600
+      && data.messageCount is int && data.messageCount >= 1 && data.messageCount <= 10000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function hasParentProfile(ownerId) {
+      return exists(/databases/$(database)/documents/botProfiles/$(ownerId))
+        && get(/databases/$(database)/documents/botProfiles/$(ownerId)).data.ownerId == request.auth.uid;
+    }
+
+    match /botProfiles/{ownerId} {
+      allow get: if isValidId(ownerId) && isOwner(ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(ownerId)
+        && isOwner(ownerId)
+        && isValidBotProfile(incoming(), ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ownerId)
+        && isOwner(ownerId)
+        && isValidBotProfile(incoming(), ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'botName',
+          'productName',
+          'welcomeMessage',
+          'replyLanguage',
+          'salesTone',
+          'ownerPersona',
+          'discountPolicy',
+          'upiId',
+          'paymentInstructions',
+          'appDownloadUrl',
+          'appDeliveryMessage',
+          'ownerTelegramHandle',
+          'guardrails',
+          'trainingNotes',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(ownerId) && isOwner(ownerId);
+
+      match /plans/{planId} {
+        allow get: if isValidId(ownerId) && isValidId(planId) && isOwner(ownerId) && hasParentProfile(ownerId);
+        allow list: if isOwner(ownerId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(ownerId)
+          && isValidId(planId)
+          && isOwner(ownerId)
+          && isValidPricingPlan(incoming(), ownerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId);
+        allow update: if isValidId(ownerId)
+          && isValidId(planId)
+          && isOwner(ownerId)
+          && isValidPricingPlan(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'targetAudience',
+            'duration',
+            'priceInr',
+            'features',
+            'highlighted',
+            'active',
+            'sortOrder',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(ownerId) && isValidId(planId) && isOwner(ownerId) && hasParentProfile(ownerId);
+      }
+
+      match /doubts/{doubtId} {
+        allow get: if isValidId(ownerId) && isValidId(doubtId) && isOwner(ownerId) && hasParentProfile(ownerId);
+        allow list: if isOwner(ownerId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(ownerId)
+          && isValidId(doubtId)
+          && isOwner(ownerId)
+          && isValidCustomerDoubt(incoming(), ownerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId);
+        allow update: if isValidId(ownerId)
+          && isValidId(doubtId)
+          && isOwner(ownerId)
+          && isValidCustomerDoubt(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'category',
+            'question',
+            'answer',
+            'active',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(ownerId) && isValidId(doubtId) && isOwner(ownerId) && hasParentProfile(ownerId);
+      }
+
+      match /leads/{leadId} {
+        allow get: if isValidId(ownerId) && isValidId(leadId) && isOwner(ownerId) && hasParentProfile(ownerId);
+        allow list: if isOwner(ownerId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(ownerId)
+          && isValidId(leadId)
+          && isOwner(ownerId)
+          && isValidCustomerLead(incoming(), ownerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId);
+        allow update: if isValidId(ownerId)
+          && isValidId(leadId)
+          && isOwner(ownerId)
+          && isValidCustomerLead(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status != 'closed'
+          && hasParentProfile(ownerId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['interestedPlan', 'status', 'lastMessage', 'messageCount', 'updatedAt'])
+          );
+        allow delete: if isValidId(ownerId) && isValidId(leadId) && isOwner(ownerId) && hasParentProfile(ownerId);
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PredictorBot Studio",
+  "description": "Automated Hindi & Hinglish Telegram sales and customer-support bot studio for selling your Predictor with human-style AI chat, voice & video training, QR scanner payment approval, and code export.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

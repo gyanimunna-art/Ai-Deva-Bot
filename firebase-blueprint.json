@@ -1,0 +1,305 @@
+{
+  "entities": {
+    "BotProfile": {
+      "title": "BotProfile",
+      "description": "Owner-configured Predictor Telegram Bot human persona, payment scanner details, and app delivery message.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "botName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "welcomeMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "replyLanguage": {
+          "type": "string",
+          "enum": ["hinglish", "hindi", "english"]
+        },
+        "salesTone": {
+          "type": "string",
+          "enum": ["friendly", "professional", "direct"]
+        },
+        "ownerPersona": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 800
+        },
+        "discountPolicy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "upiId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "paymentInstructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "appDownloadUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "appDeliveryMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ownerTelegramHandle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "guardrails": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 800
+        },
+        "trainingNotes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "botName",
+        "productName",
+        "welcomeMessage",
+        "replyLanguage",
+        "salesTone",
+        "ownerPersona",
+        "discountPolicy",
+        "upiId",
+        "paymentInstructions",
+        "appDownloadUrl",
+        "appDeliveryMessage",
+        "ownerTelegramHandle",
+        "guardrails",
+        "trainingNotes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PricingPlan": {
+      "title": "PricingPlan",
+      "description": "A subscription or license plan for the Predictor product.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetAudience": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "duration": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "priceInr": {
+          "type": "number"
+        },
+        "features": {
+          "type": "array"
+        },
+        "highlighted": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "targetAudience",
+        "duration",
+        "priceInr",
+        "features",
+        "highlighted",
+        "active",
+        "sortOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerDoubt": {
+      "title": "CustomerDoubt",
+      "description": "A verified customer doubt/FAQ entry used by the bot to answer questions accurately.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["working", "accuracy", "payment", "setup", "trust"]
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "answer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "category",
+        "question",
+        "answer",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerLead": {
+      "title": "CustomerLead",
+      "description": "Captured customer chat lead and buying intent summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "customerHandle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["telegram", "simulator"]
+        },
+        "interestedPlan": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "doubt_resolved", "ready_to_buy", "payment_pending", "approved", "closed"]
+        },
+        "lastMessage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "messageCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "customerName",
+        "customerHandle",
+        "channel",
+        "interestedPlan",
+        "status",
+        "lastMessage",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/botProfiles/{ownerId}": {
+      "schema": { "$ref": "#/entities/BotProfile" },
+      "description": "Stores each owner's Predictor Telegram Bot human persona, payment setup, and delivery config."
+    },
+    "/botProfiles/{ownerId}/plans/{planId}": {
+      "schema": { "$ref": "#/entities/PricingPlan" },
+      "description": "Stores pricing tiers and packages offered by the owner's Predictor bot."
+    },
+    "/botProfiles/{ownerId}/doubts/{doubtId}": {
+      "schema": { "$ref": "#/entities/CustomerDoubt" },
+      "description": "Stores verified FAQ answers for customer doubts handled by the bot."
+    },
+    "/botProfiles/{ownerId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/CustomerLead" },
+      "description": "Stores customer inquiries and buying intent records captured from chat sessions."
+    }
+  }
+}

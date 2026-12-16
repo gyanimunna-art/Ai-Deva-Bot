@@ -1,0 +1,3489 @@
+import { GoogleGenAI } from '@google/genai';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DEFAULT_BOT_CONFIG } from '../src/data/defaultBotConfig.ts';
+import type {
+  BotBehaviorRules,
+  BotConfigPayload,
+  BotModifierPlanChange,
+  BotModifierResult,
+  BotProfile,
+  BroadcastAudience,
+  BroadcastLog,
+  ChatTurn,
+  CustomerLead,
+  DoubtCategory,
+  LeadStatus,
+  LiveBotStatus,
+  PaymentApprovalRequest,
+  TrainingSessionLog,
+} from '../src/types/bot.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), '.bot-runtime');
+const SCREENSHOTS_DIR = path.join(DATA_DIR, 'screenshots');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const LEADS_FILE = path.join(DATA_DIR, 'leads.json');
+const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
+const TRAINING_LOGS_FILE = path.join(DATA_DIR, 'training-logs.json');
+const SCANNER_META_FILE = path.join(DATA_DIR, 'scanner-meta.json');
+const BEHAVIOR_RULES_FILE = path.join(DATA_DIR, 'behavior-rules.json');
+const AWAITING_UTR_FILE = path.join(DATA_DIR, 'awaiting-utr.json');
+const BROADCASTS_FILE = path.join(DATA_DIR, 'broadcasts.json');
+const WEBHOOK_META_FILE = path.join(DATA_DIR, 'webhook-meta.json');
+
+export const DEFAULT_BEHAVIOR_RULES: BotBehaviorRules = {
+  singlePendingRequestOnly: true,
+  requireUtrWithScreenshot: true,
+  autoReadScreenshotUtr: true,
+  utrDigitsRequired: 12,
+  trackApprovedCustomers: true,
+  antiTimepassGuard: true,
+  qrFollowUpEnabled: true,
+  qrFollowUpDelayMinutes: 30,
+  postApprovalHostingGuide:
+    'Jab approved customer Hosting ya License Key ke baare me pooche: use bolo ki bhai app ke andar hi aapko saari detail milegi, aap app open karke dekho. Agar wo pooche ki "hosting ke baad bhi koi process hai kya?", to bilkul seedha "nahi koi process nahi hai" mat bolo — balki aise samjhao ki bhai abhi aapko sirf hosting par dhyan dena hai, aage ka kuch sochne ki zaroorat nahi hai; jaise hi aap hosting complete karoge aapka app khul jayega aur fir aap app ke andar sab kuch acche se dekh paoge.',
+  postApprovalLicenseKeyGuide:
+    'Jab approved customer License Key ke baare me pooche: use bolo ki aap app ke andar check karo wahan saari detail hai, aur License Key bilkul final step hai — iske baad koi aur process nahi hai, activate karte hi predictor/hack poora chalne lagega.',
+  customWorkflowRules: [],
+};
+
+interface AwaitingUtrDraft {
+  leadId: string;
+  telegramChatId: number | null;
+  customerName: string;
+  customerHandle: string;
+  channel: 'telegram' | 'simulator';
+  planTitle: string;
+  screenshotUrl: string;
+  telegramFileId?: string;
+  aiDetectedAmount?: string;
+  aiPaymentDateTime?: string;
+  aiPaymentApp?: string;
+  customerNote: string;
+  createdAt: string;
+}
+
+interface WebhookMeta {
+  enabled: boolean;
+  url: string;
+}
+
+let activeConfig: BotConfigPayload = structuredClone(DEFAULT_BOT_CONFIG);
+let activeLeads: CustomerLead[] = [];
+let paymentRequests: PaymentApprovalRequest[] = [];
+let trainingLogs: TrainingSessionLog[] = [];
+let broadcastLogs: BroadcastLog[] = [];
+let behaviorRules: BotBehaviorRules = structuredClone(DEFAULT_BEHAVIOR_RULES);
+let awaitingUtrByLead: Record<string, AwaitingUtrDraft> = {};
+let webhookMeta: WebhookMeta = { enabled: false, url: '' };
+let lastSyncedAt: string | null = null;
+let customScannerMeta: { filename: string; mimeType: string } | null = null;
+
+function ensureDirs() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(SCREENSHOTS_DIR)) fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+}
+
+function loadRuntimeState() {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')) as Partial<BotConfigPayload>;
+      if (parsed?.profile && Array.isArray(parsed?.plans) && Array.isArray(parsed?.doubts)) {
+        const mergedProfile = { ...DEFAULT_BOT_CONFIG.profile, ...parsed.profile };
+        if (mergedProfile.discountPolicy?.includes('trial ₹299 se shuru hai')) {
+          mergedProfile.discountPolicy = DEFAULT_BOT_CONFIG.profile.discountPolicy;
+        }
+        if (mergedProfile.trainingNotes?.includes('chhote ₹299 trial se check karne bolo')) {
+          mergedProfile.trainingNotes = mergedProfile.trainingNotes.replace(
+            'chhote ₹299 trial se check karne bolo',
+            'apne sabse chhote active starter plan se check karne bolo',
+          );
+        }
+        const cleanedDoubts = parsed.doubts.map((d) => {
+          const fallback = DEFAULT_BOT_CONFIG.doubts.find((def) => def.id === d.id);
+          if (fallback && /₹299\s*(?:wale|wala|ka)\s*3-day\s*trial/i.test(d.answer)) {
+            return { ...d, answer: fallback.answer };
+          }
+          return d;
+        });
+        activeConfig = {
+          profile: mergedProfile,
+          plans: parsed.plans,
+          doubts: cleanedDoubts,
+        };
+      }
+    }
+    if (fs.existsSync(LEADS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(LEADS_FILE, 'utf-8')) as CustomerLead[];
+      if (Array.isArray(parsed)) activeLeads = parsed.slice(0, 100);
+    }
+    if (fs.existsSync(PAYMENTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PAYMENTS_FILE, 'utf-8')) as PaymentApprovalRequest[];
+      if (Array.isArray(parsed)) {
+        paymentRequests = parsed.slice(0, 100).map((r) => ({
+          ...r,
+          utrNumber: typeof r.utrNumber === 'string' ? r.utrNumber : '',
+        }));
+      }
+    }
+    if (fs.existsSync(TRAINING_LOGS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(TRAINING_LOGS_FILE, 'utf-8')) as TrainingSessionLog[];
+      if (Array.isArray(parsed)) trainingLogs = parsed.slice(0, 50);
+    }
+    if (fs.existsSync(BEHAVIOR_RULES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BEHAVIOR_RULES_FILE, 'utf-8')) as Partial<BotBehaviorRules>;
+      if (parsed && typeof parsed === 'object') {
+        const legacyHostingSnippet = 'aapko app ke andar hi bataya jayega';
+        const hostingGuide =
+          typeof parsed.postApprovalHostingGuide === 'string' &&
+          !parsed.postApprovalHostingGuide.includes(legacyHostingSnippet)
+            ? parsed.postApprovalHostingGuide
+            : DEFAULT_BEHAVIOR_RULES.postApprovalHostingGuide;
+        behaviorRules = {
+          ...DEFAULT_BEHAVIOR_RULES,
+          ...parsed,
+          postApprovalHostingGuide: hostingGuide,
+          customWorkflowRules: Array.isArray(parsed.customWorkflowRules)
+            ? parsed.customWorkflowRules.map((r) => String(r).trim()).filter(Boolean).slice(0, 25)
+            : [],
+        };
+      }
+    }
+    if (fs.existsSync(BROADCASTS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BROADCASTS_FILE, 'utf-8')) as BroadcastLog[];
+      if (Array.isArray(parsed)) broadcastLogs = parsed.slice(0, 50);
+    }
+    if (fs.existsSync(WEBHOOK_META_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(WEBHOOK_META_FILE, 'utf-8')) as Partial<WebhookMeta>;
+      if (parsed && typeof parsed.url === 'string') {
+        webhookMeta = { enabled: Boolean(parsed.enabled), url: parsed.url };
+      }
+    }
+    if (fs.existsSync(AWAITING_UTR_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(AWAITING_UTR_FILE, 'utf-8')) as Record<
+        string,
+        AwaitingUtrDraft
+      >;
+      if (parsed && typeof parsed === 'object') awaitingUtrByLead = parsed;
+    }
+    if (fs.existsSync(SCANNER_META_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SCANNER_META_FILE, 'utf-8')) as {
+        filename?: string;
+        mimeType?: string;
+      };
+      if (parsed?.filename && parsed?.mimeType) {
+        const candidate = path.resolve(DATA_DIR, path.basename(parsed.filename));
+        if (candidate.startsWith(DATA_DIR + path.sep) && fs.existsSync(candidate)) {
+          customScannerMeta = { filename: path.basename(parsed.filename), mimeType: parsed.mimeType };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Runtime state load skipped:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function persistJson(filePath: string, data: unknown) {
+  try {
+    ensureDirs();
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Could not persist runtime file:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+loadRuntimeState();
+
+export function getActiveBotConfig(): BotConfigPayload {
+  return activeConfig;
+}
+
+export function setActiveBotConfig(next: BotConfigPayload): BotConfigPayload {
+  activeConfig = next;
+  lastSyncedAt = new Date().toISOString();
+  persistJson(CONFIG_FILE, activeConfig);
+  return activeConfig;
+}
+
+export function getRuntimeLeads(): CustomerLead[] {
+  return activeLeads;
+}
+
+export function getLeadById(id: string): CustomerLead | null {
+  return activeLeads.find((l) => l.id === id) ?? null;
+}
+
+export function getPaymentRequests(): PaymentApprovalRequest[] {
+  return paymentRequests;
+}
+
+export function getTrainingLogs(): TrainingSessionLog[] {
+  return trainingLogs;
+}
+
+export function getBotBehaviorRules(): BotBehaviorRules {
+  return behaviorRules;
+}
+
+export function getBroadcastLogs(): BroadcastLog[] {
+  return broadcastLogs;
+}
+
+export function setBotBehaviorRules(patch: Partial<BotBehaviorRules>): BotBehaviorRules {
+  const nextDigits =
+    typeof patch.utrDigitsRequired === 'number' && Number.isFinite(patch.utrDigitsRequired)
+      ? Math.max(8, Math.min(20, Math.trunc(patch.utrDigitsRequired)))
+      : behaviorRules.utrDigitsRequired;
+
+  const nextDelay =
+    typeof patch.qrFollowUpDelayMinutes === 'number' && Number.isFinite(patch.qrFollowUpDelayMinutes)
+      ? Math.max(1, Math.min(1440, Math.trunc(patch.qrFollowUpDelayMinutes)))
+      : behaviorRules.qrFollowUpDelayMinutes;
+
+  behaviorRules = {
+    singlePendingRequestOnly:
+      typeof patch.singlePendingRequestOnly === 'boolean'
+        ? patch.singlePendingRequestOnly
+        : behaviorRules.singlePendingRequestOnly,
+    requireUtrWithScreenshot:
+      typeof patch.requireUtrWithScreenshot === 'boolean'
+        ? patch.requireUtrWithScreenshot
+        : behaviorRules.requireUtrWithScreenshot,
+    autoReadScreenshotUtr:
+      typeof patch.autoReadScreenshotUtr === 'boolean'
+        ? patch.autoReadScreenshotUtr
+        : behaviorRules.autoReadScreenshotUtr,
+    utrDigitsRequired: nextDigits,
+    trackApprovedCustomers:
+      typeof patch.trackApprovedCustomers === 'boolean'
+        ? patch.trackApprovedCustomers
+        : behaviorRules.trackApprovedCustomers,
+    antiTimepassGuard:
+      typeof patch.antiTimepassGuard === 'boolean'
+        ? patch.antiTimepassGuard
+        : behaviorRules.antiTimepassGuard,
+    qrFollowUpEnabled:
+      typeof patch.qrFollowUpEnabled === 'boolean'
+        ? patch.qrFollowUpEnabled
+        : behaviorRules.qrFollowUpEnabled,
+    qrFollowUpDelayMinutes: nextDelay,
+    postApprovalHostingGuide:
+      typeof patch.postApprovalHostingGuide === 'string'
+        ? patch.postApprovalHostingGuide.trim().slice(0, 1200)
+        : behaviorRules.postApprovalHostingGuide,
+    postApprovalLicenseKeyGuide:
+      typeof patch.postApprovalLicenseKeyGuide === 'string'
+        ? patch.postApprovalLicenseKeyGuide.trim().slice(0, 1200)
+        : behaviorRules.postApprovalLicenseKeyGuide,
+    customWorkflowRules: Array.isArray(patch.customWorkflowRules)
+      ? patch.customWorkflowRules
+          .map((r) => String(r).trim().slice(0, 300))
+          .filter(Boolean)
+          .slice(0, 25)
+      : behaviorRules.customWorkflowRules,
+  };
+  persistJson(BEHAVIOR_RULES_FILE, behaviorRules);
+  return behaviorRules;
+}
+
+export function hasPendingPaymentRequest(leadId: string): boolean {
+  return paymentRequests.some((r) => r.leadId === leadId && r.status === 'pending');
+}
+
+export function isLeadApproved(leadId: string): boolean {
+  const lead = getLeadById(leadId);
+  if (lead && (lead.status === 'approved' || Boolean(lead.approvedAt))) return true;
+  return paymentRequests.some((r) => r.leadId === leadId && r.status === 'approved');
+}
+
+export function hasAwaitingUtrDraft(leadId: string): boolean {
+  return Boolean(awaitingUtrByLead[leadId]);
+}
+
+export function isLeadCurrentlyBlocked(leadId: string): {
+  blocked: boolean;
+  permanent: boolean;
+  until: string | null;
+} {
+  const lead = getLeadById(leadId);
+  if (!lead) return { blocked: false, permanent: false, until: null };
+  if (lead.isBlocked) return { blocked: true, permanent: true, until: null };
+  if (lead.blockedUntil) {
+    const ts = Date.parse(lead.blockedUntil);
+    if (!Number.isNaN(ts) && ts > Date.now()) {
+      return { blocked: true, permanent: false, until: lead.blockedUntil };
+    }
+    lead.blockedUntil = null;
+    persistJson(LEADS_FILE, activeLeads);
+  }
+  return { blocked: false, permanent: false, until: null };
+}
+
+export function setLeadBlockedState(leadId: string, blocked: boolean): CustomerLead | null {
+  const lead = getLeadById(leadId);
+  if (!lead) return null;
+  lead.isBlocked = blocked;
+  lead.blockedUntil = null;
+  if (!blocked) lead.spamWarnings = 0;
+  lead.updatedAt = new Date().toISOString();
+  persistJson(LEADS_FILE, activeLeads);
+  return lead;
+}
+
+function addTrainingLog(entry: TrainingSessionLog) {
+  trainingLogs = [entry, ...trainingLogs].slice(0, 50);
+  persistJson(TRAINING_LOGS_FILE, trainingLogs);
+}
+
+// ============================================================================
+// Shared Gemini Clients (Module-Scope: ai for text/multimodal, audioAi v1beta)
+// ============================================================================
+
+let aiClient: GoogleGenAI | null = null;
+let audioAiClient: GoogleGenAI | null = null;
+let hydrogenCooldownUntil = 0;
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /429|RESOURCE_EXHAUSTED|Rate limit|quota/i.test(msg);
+}
+
+function getAiClient(): GoogleGenAI {
+  if (!aiClient) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new Error(
+        'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
+      );
+    }
+    aiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return aiClient;
+}
+
+function getAudioAiClient(): GoogleGenAI {
+  if (!audioAiClient) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new Error(
+        'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
+      );
+    }
+    audioAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return audioAiClient;
+}
+
+type InteractionCreateParams = Parameters<GoogleGenAI['interactions']['create']>[0];
+
+async function createInteractionWithFailover(
+  params: Omit<InteractionCreateParams, 'model' | 'store' | 'stream'>,
+  timeoutMs: number,
+  label: string,
+): Promise<{ output_text?: string }> {
+  const ai = getAiClient();
+  const modelsToTry: Array<'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'> =
+    Date.now() < hydrogenCooldownUntil
+      ? ['gemini-3.5-flash-lite']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+
+  let lastErr: unknown;
+  for (const model of modelsToTry) {
+    try {
+      const requestPayload = {
+        ...params,
+        model,
+        store: false,
+        stream: false,
+        ...(model === 'gemini-4-hydrogen'
+          ? { generation_config: { thinking_level: 'low' as const } }
+          : {}),
+      } as InteractionCreateParams;
+      const result = (await withTimeout(
+        ai.interactions.create(requestPayload),
+        timeoutMs,
+        `${label} (${model})`,
+      )) as { output_text?: string };
+      return result;
+    } catch (err) {
+      lastErr = err;
+      console.warn(
+        `${label} failed on ${model}:`,
+        err instanceof Error ? err.message.slice(0, 220) : String(err),
+      );
+      if (model === 'gemini-4-hydrogen' && isQuotaOrRateLimitError(err)) {
+        // Free-tier daily quota hit on gemini-4-hydrogen -> route straight to gemini-3.5-flash-lite for 10 min
+        hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`${label} failed on all Gemini models.`);
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ============================================================================
+// Audio Transcription (Customer Voice Notes & Owner Daily Voice Training)
+// ============================================================================
+
+export async function transcribeAudioBase64(
+  base64Data: string,
+  mimeType: string,
+): Promise<string> {
+  const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
+
+  // Primary: gemini-3.5-transcribe via v1beta Interactions API
+  try {
+    const audioAi = getAudioAiClient();
+    const interaction = await withTimeout(
+      audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: base64Data,
+            mime_type: cleanMime,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe this Hindi, Hinglish, or English voice message accurately word for word. Return only the spoken words.',
+          },
+        ],
+        store: false,
+      }),
+      20000,
+      'Audio transcription',
+    );
+    const out = (interaction.output_text ?? '').trim();
+    if (out) return out;
+  } catch (err) {
+    console.warn(
+      'Primary transcribe fallback triggered:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  // Fallback: multimodal audio transcription via Interactions API with automatic failover
+  const fallback = await createInteractionWithFailover(
+    {
+      input: [
+        { type: 'audio', mime_type: cleanMime, data: base64Data },
+        {
+          type: 'text',
+          text: 'Listen to this Hindi/Hinglish/English voice note and transcribe exactly what the speaker said in plain Roman Hinglish or Hindi. Return only the spoken text.',
+        },
+      ],
+    },
+    22000,
+    'Multimodal audio transcription',
+  );
+  return (fallback.output_text ?? '').trim();
+}
+
+// ============================================================================
+// Owner Voice & Chat-Video Training Analyzers
+// ============================================================================
+
+const ALLOWED_DOUBT_CATEGORIES = new Set<DoubtCategory>([
+  'working',
+  'accuracy',
+  'payment',
+  'setup',
+  'trust',
+]);
+
+export interface TrainingExtractionResult {
+  transcriptOrSummary: string;
+  learnedStyle: string;
+  extractedDoubts: Array<{
+    category: DoubtCategory;
+    question: string;
+    answer: string;
+  }>;
+  log: TrainingSessionLog;
+}
+
+function sanitizeInactivePricesInText(text: string, plans: BotConfigPayload['plans']): string {
+  if (!text) return text;
+  const activePlans = plans.filter((p) => p.active).sort((a, b) => a.priceInr - b.priceInr);
+  if (activePlans.length === 0) return text;
+  const activePrices = new Set(activePlans.map((p) => Math.round(p.priceInr)));
+  const lowest = activePlans[0];
+  const lowestLabel = `${lowest.title} (${formatInr(lowest.priceInr)})`;
+
+  let out = text;
+  for (const stalePrice of [299, 599, 1499, 3999]) {
+    if (activePrices.has(stalePrice)) continue;
+    const regex = new RegExp(
+      `(?:₹|rs\\.?\\s*)?${stalePrice}(?:\\s*(?:wale|wala|ka)\\s*(?:\\d+\\s*-?\\s*day\\s*)?(?:trial|plan|pass)?)?`,
+      'gi',
+    );
+    out = out.replace(regex, lowestLabel);
+  }
+  return out;
+}
+
+export function applyTrainerModificationsOnServer(mod: BotModifierResult): {
+  config: BotConfigPayload;
+  rules: BotBehaviorRules;
+} {
+  const newDoubts = (mod.extractedDoubts || []).map((d, idx) => ({
+    id: `doubt_mod_${Date.now()}_${idx}`,
+    category: d.category,
+    question: d.question,
+    answer: d.answer,
+    active: true,
+  }));
+
+  const existingNotes = activeConfig.profile.trainingNotes.trim();
+  const baseNotes =
+    typeof mod.replaceTrainingNotes === 'string' && mod.replaceTrainingNotes.trim()
+      ? mod.replaceTrainingNotes.trim().slice(0, 2000)
+      : mod.learnedStyle
+        ? existingNotes
+          ? `${existingNotes}\n- ${mod.learnedStyle}`.slice(-2000)
+          : `- ${mod.learnedStyle}`.slice(0, 2000)
+        : existingNotes;
+
+  let nextPlans = activeConfig.plans.map((p) => ({ ...p }));
+  for (const change of mod.planChanges || []) {
+    const targetTitle = change.title.trim().toLowerCase();
+    const targetPrice = typeof change.priceInr === 'number' ? Math.round(change.priceInr) : null;
+    if (!targetTitle && targetPrice === null) continue;
+
+    const findMatchingIndices = (): number[] => {
+      const idxs: number[] = [];
+      nextPlans.forEach((p, idx) => {
+        const pt = p.title.toLowerCase();
+        const titleMatch =
+          Boolean(targetTitle) &&
+          (pt === targetTitle || pt.includes(targetTitle) || targetTitle.includes(pt));
+        const priceMatch = targetPrice !== null && Math.round(p.priceInr) === targetPrice;
+        if (titleMatch || (change.action !== 'add' && !targetTitle && priceMatch)) {
+          idxs.push(idx);
+        } else if (
+          (change.action === 'delete' || change.action === 'deactivate') &&
+          priceMatch
+        ) {
+          idxs.push(idx);
+        }
+      });
+      return idxs;
+    };
+
+    const matches = findMatchingIndices();
+    if (change.action === 'delete') {
+      if (matches.length > 0) {
+        const removeSet = new Set(matches);
+        nextPlans = nextPlans.filter((_, i) => !removeSet.has(i));
+      }
+    } else if (change.action === 'deactivate') {
+      for (const idx of matches) {
+        nextPlans[idx] = { ...nextPlans[idx], active: false };
+      }
+    } else if (change.action === 'update' && matches.length > 0) {
+      const idx = matches[0];
+      const cur = nextPlans[idx];
+      nextPlans[idx] = {
+        ...cur,
+        ...(typeof change.priceInr === 'number' && change.priceInr > 0
+          ? { priceInr: Math.round(change.priceInr) }
+          : {}),
+        ...(change.duration ? { duration: change.duration } : {}),
+        ...(change.targetAudience ? { targetAudience: change.targetAudience } : {}),
+        ...(typeof change.active === 'boolean' ? { active: change.active } : {}),
+      };
+    } else if (
+      (change.action === 'add' || (change.action === 'update' && matches.length === 0)) &&
+      typeof change.priceInr === 'number' &&
+      change.priceInr > 0
+    ) {
+      nextPlans.push({
+        id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        title: change.title.trim() || `Plan ${formatInr(change.priceInr)}`,
+        duration: change.duration?.trim() || '30 Days',
+        priceInr: Math.round(change.priceInr),
+        targetAudience: change.targetAudience?.trim() || 'All regular users',
+        features: ['Instant App Access', 'Priority Telegram Support'],
+        highlighted: false,
+        active: change.active ?? true,
+        sortOrder: nextPlans.length + 1,
+      });
+    }
+  }
+
+  let nextProfile: BotProfile = {
+    ...activeConfig.profile,
+    ...mod.profilePatch,
+    trainingNotes: baseNotes,
+  };
+
+  let nextDoubts = [...newDoubts, ...activeConfig.doubts].slice(0, 80);
+  if (mod.cleanStalePricesFromDoubts) {
+    nextProfile = {
+      ...nextProfile,
+      discountPolicy: sanitizeInactivePricesInText(nextProfile.discountPolicy, nextPlans),
+      trainingNotes: sanitizeInactivePricesInText(nextProfile.trainingNotes, nextPlans),
+    };
+    nextDoubts = nextDoubts.map((d) => ({
+      ...d,
+      answer: sanitizeInactivePricesInText(d.answer, nextPlans),
+    }));
+  }
+
+  const nextConfig: BotConfigPayload = {
+    profile: nextProfile,
+    plans: nextPlans,
+    doubts: nextDoubts,
+  };
+  const savedConfig = setActiveBotConfig(nextConfig);
+
+  let savedRules = behaviorRules;
+  const hasBehaviorPatch = Object.keys(mod.behaviorPatch || {}).length > 0;
+  const hasNewWorkflowRules = (mod.addedWorkflowRules || []).length > 0;
+  if (hasBehaviorPatch || hasNewWorkflowRules) {
+    const mergedRules = Array.from(
+      new Set([
+        ...behaviorRules.customWorkflowRules,
+        ...(mod.addedWorkflowRules || []).map((r) => r.trim()).filter(Boolean),
+      ]),
+    ).slice(-25);
+
+    savedRules = setBotBehaviorRules({
+      ...(mod.behaviorPatch || {}),
+      ...(hasNewWorkflowRules ? { customWorkflowRules: mergedRules } : {}),
+    });
+  }
+
+  return { config: savedConfig, rules: savedRules };
+}
+
+export async function runAiBotTrainer(params: {
+  commandText?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+  videoBase64?: string;
+  videoMimeType?: string;
+  mode?: 'auto' | 'customer_chat_example' | 'bot_mistake_fix';
+  autoApply?: boolean;
+}): Promise<BotModifierResult> {
+  let cleanCommand = (params.commandText ?? '').trim();
+
+  if (params.audioBase64 && params.audioMimeType) {
+    const spoken = await transcribeAudioBase64(params.audioBase64, params.audioMimeType);
+    if (!spoken && !cleanCommand && !params.imageBase64 && !params.videoBase64) {
+      throw new Error('Voice note me koi clear aawaz sunai nahi di. Kripya dobara record karein.');
+    }
+    if (spoken) {
+      cleanCommand = cleanCommand ? `${cleanCommand}\nVoice Note: ${spoken}` : spoken;
+    }
+  }
+
+  if (!cleanCommand && !params.imageBase64 && !params.videoBase64) {
+    throw new Error('Kripya koi instruction likho/bolo, ya screenshot/video upload karo.');
+  }
+
+  const mode = params.mode ?? 'auto';
+  const source: TrainingSessionLog['source'] = params.videoBase64
+    ? 'video'
+    : params.imageBase64
+      ? 'screenshot'
+      : params.audioBase64
+        ? 'voice'
+        : 'ai_trainer';
+
+  const currentPlansSummary = activeConfig.plans
+    .map(
+      (p) =>
+        `- "${p.title}" (${p.duration}): ₹${p.priceInr} [active=${p.active}]`,
+    )
+    .join('\n');
+
+  const currentDoubtsSummary = activeConfig.doubts
+    .filter((d) => d.active)
+    .slice(0, 12)
+    .map((d) => `- Q: ${d.question} -> A: ${d.answer.slice(0, 160)}`)
+    .join('\n');
+
+  const modeDirective =
+    mode === 'customer_chat_example'
+      ? `MODE: CUSTOMER CHAT TRAINING EXAMPLE. The owner attached a screenshot or video showing how THEY personally talk to customers. Carefully study their exact Hindi/Hinglish phrases, reassurance style, pricing style, and Q&A answers. Extract those Q&A pairs and speaking rules so the bot copies their exact human style.`
+      : mode === 'bot_mistake_fix'
+        ? `MODE: BOT MISTAKE / BUG FIX FROM SCREENSHOT OR VIDEO. The owner attached a screenshot or video showing a mistake or bad reply from the bot. Carefully inspect what went wrong (wrong price like ₹299 when owner uses custom plans, repetitive reply, confusing answer, ignoring custom rules, etc.) and fix it completely via planChanges, profilePatch, replaceTrainingNotes, cleanStalePricesFromDoubts, addedWorkflowRules, or extractedDoubts.`
+        : `MODE: ALL-IN-ONE AI BOT ENGINEER. Understand the owner's instruction (and any attached screenshot or video) and automatically apply every fix, plan change, style update, Q&A, or rule change requested.`;
+
+  const promptText = `You are the live AI Bot Engineer inside PredictorBot Studio — just like a senior AI co-builder sitting with the business owner. You directly control and modify their live Telegram sales bot!
+
+${modeDirective}
+
+CURRENT LIVE BOT CONFIGURATION:
+- Bot Name: ${activeConfig.profile.botName}
+- Product Name: ${activeConfig.profile.productName}
+- Discount Policy: ${activeConfig.profile.discountPolicy}
+- UPI ID: ${activeConfig.profile.upiId}
+- Current Training Notes:
+${activeConfig.profile.trainingNotes || '(none)'}
+- Current Plans in Database:
+${currentPlansSummary || '(none)'}
+- Current Active Doubts/Q&A:
+${currentDoubtsSummary || '(none)'}
+- Current Functional Switches:
+  * singlePendingRequestOnly: ${behaviorRules.singlePendingRequestOnly}
+  * requireUtrWithScreenshot: ${behaviorRules.requireUtrWithScreenshot}
+  * autoReadScreenshotUtr: ${behaviorRules.autoReadScreenshotUtr}
+  * utrDigitsRequired: ${behaviorRules.utrDigitsRequired}
+  * trackApprovedCustomers: ${behaviorRules.trackApprovedCustomers}
+  * antiTimepassGuard: ${behaviorRules.antiTimepassGuard}
+  * qrFollowUpEnabled: ${behaviorRules.qrFollowUpEnabled}
+  * qrFollowUpDelayMinutes: ${behaviorRules.qrFollowUpDelayMinutes}
+
+OWNER'S MESSAGE / VOICE INSTRUCTION:
+"${cleanCommand || '(Analyze the uploaded screenshot/video and update the bot accordingly)'}"
+
+CRITICAL RULES FOR PLAN & PRICE UPDATES:
+- If the owner says to ONLY show their own plans (or remove/hide old plans like ₹299, ₹599, ₹1499, ₹3999, or keep only ₹499 and ₹899), you MUST:
+  1) Use "planChanges" with action="delete" or action="deactivate" for every unwanted plan title currently in Current Plans in Database!
+  2) Set "cleanStalePricesFromDoubts": true so old prices like ₹299 are automatically scrubbed from discountPolicy, trainingNotes, and default Q&As.
+  3) Add/update any missing custom plans the owner mentioned.
+
+Return ONLY valid JSON:
+1. summary: Warm, clear Hinglish reply (2-4 lines) telling the owner EXACTLY what you saw and what you fixed/updated in the live bot right now.
+2. learnedStyle: Concise new speaking-style rule to append to trainingNotes (empty string if replaceTrainingNotes used or none needed).
+3. replaceTrainingNotes: ONLY set if you need to rewrite/clean existing trainingNotes (for example removing outdated ₹299 mentions or conflicting rules); otherwise empty string.
+4. cleanStalePricesFromDoubts: Boolean — set true if plan prices changed or old plans were removed/deactivated.
+5. profilePatch: ONLY include changed keys.
+6. behaviorPatch: ONLY include changed functional switches/guides.
+7. addedWorkflowRules: Array of concise runtime workflow rules to add.
+8. planChanges: Array of plan edits (action: 'add' | 'update' | 'delete' | 'deactivate').
+9. extractedDoubts: Any customer Q&A pairs extracted from screenshot/video/command.`;
+
+  const inputParts: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; mime_type: string; data: string }
+    | { type: 'video'; mime_type: string; data: string }
+  > = [];
+
+  if (params.imageBase64 && params.imageMimeType) {
+    inputParts.push({
+      type: 'image',
+      mime_type: params.imageMimeType,
+      data: params.imageBase64,
+    });
+  }
+  if (params.videoBase64 && params.videoMimeType) {
+    inputParts.push({
+      type: 'video',
+      mime_type: params.videoMimeType,
+      data: params.videoBase64,
+    });
+  }
+  inputParts.push({ type: 'text', text: promptText });
+
+  const response = await createInteractionWithFailover(
+    {
+      input: inputParts.length === 1 ? promptText : inputParts,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            learnedStyle: { type: 'string' },
+            replaceTrainingNotes: { type: 'string' },
+            cleanStalePricesFromDoubts: { type: 'boolean' },
+            profilePatch: {
+              type: 'object',
+              properties: {
+                botName: { type: 'string' },
+                productName: { type: 'string' },
+                welcomeMessage: { type: 'string' },
+                ownerPersona: { type: 'string' },
+                discountPolicy: { type: 'string' },
+                upiId: { type: 'string' },
+                paymentInstructions: { type: 'string' },
+                appDeliveryMessage: { type: 'string' },
+              },
+            },
+            behaviorPatch: {
+              type: 'object',
+              properties: {
+                singlePendingRequestOnly: { type: 'boolean' },
+                requireUtrWithScreenshot: { type: 'boolean' },
+                autoReadScreenshotUtr: { type: 'boolean' },
+                utrDigitsRequired: { type: 'integer' },
+                trackApprovedCustomers: { type: 'boolean' },
+                antiTimepassGuard: { type: 'boolean' },
+                qrFollowUpEnabled: { type: 'boolean' },
+                qrFollowUpDelayMinutes: { type: 'integer' },
+                postApprovalHostingGuide: { type: 'string' },
+                postApprovalLicenseKeyGuide: { type: 'string' },
+              },
+            },
+            addedWorkflowRules: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            planChanges: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  action: { type: 'string', enum: ['add', 'update', 'delete', 'deactivate'] },
+                  title: { type: 'string' },
+                  duration: { type: 'string' },
+                  priceInr: { type: 'number' },
+                  targetAudience: { type: 'string' },
+                  active: { type: 'boolean' },
+                },
+                required: ['action', 'title'],
+              },
+            },
+            extractedDoubts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  category: {
+                    type: 'string',
+                    enum: ['working', 'accuracy', 'payment', 'setup', 'trust'],
+                  },
+                  question: { type: 'string' },
+                  answer: { type: 'string' },
+                },
+                required: ['category', 'question', 'answer'],
+              },
+            },
+          },
+          required: ['summary', 'learnedStyle', 'addedWorkflowRules', 'planChanges', 'extractedDoubts'],
+        },
+      },
+    },
+    params.videoBase64 ? 48000 : 30000,
+    'AI Bot Trainer',
+  );
+
+  const parsed = JSON.parse((response.output_text ?? '{}').trim()) as {
+    summary?: string;
+    learnedStyle?: string;
+    replaceTrainingNotes?: string;
+    cleanStalePricesFromDoubts?: boolean;
+    profilePatch?: Partial<BotProfile>;
+    behaviorPatch?: Partial<BotBehaviorRules>;
+    addedWorkflowRules?: string[];
+    planChanges?: BotModifierPlanChange[];
+    extractedDoubts?: Array<{ category?: string; question?: string; answer?: string }>;
+  };
+
+  const profilePatch: Partial<BotProfile> = {};
+  const rawProfile = parsed.profilePatch ?? {};
+  const allowedProfileKeys: Array<keyof BotProfile> = [
+    'botName',
+    'productName',
+    'welcomeMessage',
+    'ownerPersona',
+    'discountPolicy',
+    'upiId',
+    'paymentInstructions',
+    'appDeliveryMessage',
+  ];
+  for (const key of allowedProfileKeys) {
+    const val = rawProfile[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      (profilePatch as Record<string, string>)[key] = val.trim().slice(0, 800);
+    }
+  }
+
+  const behaviorPatch: Partial<BotBehaviorRules> = {};
+  const rawBehavior = parsed.behaviorPatch ?? {};
+  if (typeof rawBehavior.singlePendingRequestOnly === 'boolean') {
+    behaviorPatch.singlePendingRequestOnly = rawBehavior.singlePendingRequestOnly;
+  }
+  if (typeof rawBehavior.requireUtrWithScreenshot === 'boolean') {
+    behaviorPatch.requireUtrWithScreenshot = rawBehavior.requireUtrWithScreenshot;
+  }
+  if (typeof rawBehavior.autoReadScreenshotUtr === 'boolean') {
+    behaviorPatch.autoReadScreenshotUtr = rawBehavior.autoReadScreenshotUtr;
+  }
+  if (typeof rawBehavior.utrDigitsRequired === 'number' && rawBehavior.utrDigitsRequired >= 8) {
+    behaviorPatch.utrDigitsRequired = Math.min(20, Math.trunc(rawBehavior.utrDigitsRequired));
+  }
+  if (typeof rawBehavior.trackApprovedCustomers === 'boolean') {
+    behaviorPatch.trackApprovedCustomers = rawBehavior.trackApprovedCustomers;
+  }
+  if (typeof rawBehavior.antiTimepassGuard === 'boolean') {
+    behaviorPatch.antiTimepassGuard = rawBehavior.antiTimepassGuard;
+  }
+  if (typeof rawBehavior.qrFollowUpEnabled === 'boolean') {
+    behaviorPatch.qrFollowUpEnabled = rawBehavior.qrFollowUpEnabled;
+  }
+  if (typeof rawBehavior.qrFollowUpDelayMinutes === 'number' && rawBehavior.qrFollowUpDelayMinutes >= 5) {
+    behaviorPatch.qrFollowUpDelayMinutes = Math.min(240, Math.trunc(rawBehavior.qrFollowUpDelayMinutes));
+  }
+  if (typeof rawBehavior.postApprovalHostingGuide === 'string' && rawBehavior.postApprovalHostingGuide.trim()) {
+    behaviorPatch.postApprovalHostingGuide = rawBehavior.postApprovalHostingGuide.trim().slice(0, 1200);
+  }
+  if (typeof rawBehavior.postApprovalLicenseKeyGuide === 'string' && rawBehavior.postApprovalLicenseKeyGuide.trim()) {
+    behaviorPatch.postApprovalLicenseKeyGuide = rawBehavior.postApprovalLicenseKeyGuide.trim().slice(0, 1200);
+  }
+
+  const addedWorkflowRules = (parsed.addedWorkflowRules ?? [])
+    .map((r) => String(r).trim().slice(0, 300))
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const planChanges: BotModifierPlanChange[] = (parsed.planChanges ?? [])
+    .filter((p) => p && (typeof p.title === 'string' || typeof p.priceInr === 'number'))
+    .slice(0, 10)
+    .map((p) => ({
+      action:
+        p.action === 'add' || p.action === 'delete' || p.action === 'deactivate'
+          ? p.action
+          : 'update',
+      title: String(p.title ?? '').trim().slice(0, 80),
+      duration: typeof p.duration === 'string' ? p.duration.trim().slice(0, 40) : undefined,
+      priceInr:
+        typeof p.priceInr === 'number' && Number.isFinite(p.priceInr)
+          ? Math.max(0, Math.round(p.priceInr))
+          : undefined,
+      targetAudience:
+        typeof p.targetAudience === 'string' ? p.targetAudience.trim().slice(0, 100) : undefined,
+      active: typeof p.active === 'boolean' ? p.active : undefined,
+    }));
+
+  const extractedDoubts = (parsed.extractedDoubts ?? [])
+    .slice(0, 10)
+    .map((d) => ({
+      category: ALLOWED_DOUBT_CATEGORIES.has(d.category as DoubtCategory)
+        ? (d.category as DoubtCategory)
+        : 'trust',
+      question: String(d.question ?? '').trim().slice(0, 240),
+      answer: String(d.answer ?? '').trim().slice(0, 1200),
+    }))
+    .filter((d) => d.question && d.answer);
+
+  const learnedStyle = String(parsed.learnedStyle ?? '').trim().slice(0, 600);
+  const replaceTrainingNotes =
+    typeof parsed.replaceTrainingNotes === 'string' && parsed.replaceTrainingNotes.trim()
+      ? parsed.replaceTrainingNotes.trim().slice(0, 2000)
+      : undefined;
+  const cleanStalePricesFromDoubts = Boolean(
+    parsed.cleanStalePricesFromDoubts ||
+      planChanges.some((c) => c.action === 'delete' || c.action === 'deactivate'),
+  );
+
+  const changesSummary: string[] = [];
+  if (Object.keys(profilePatch).length > 0) {
+    changesSummary.push(`Profile updated (${Object.keys(profilePatch).join(', ')})`);
+  }
+  if (Object.keys(behaviorPatch).length > 0) {
+    changesSummary.push(`Live bot functions updated (${Object.keys(behaviorPatch).join(', ')})`);
+  }
+  if (addedWorkflowRules.length > 0) {
+    changesSummary.push(`${addedWorkflowRules.length} new workflow rule(s) added`);
+  }
+  if (planChanges.length > 0) {
+    changesSummary.push(`${planChanges.length} pricing plan change(s) applied`);
+  }
+  if (cleanStalePricesFromDoubts) {
+    changesSummary.push('Purane default rates clean kar diye gaye');
+  }
+  if (extractedDoubts.length > 0) {
+    changesSummary.push(`${extractedDoubts.length} Q&A pair(s) learned`);
+  }
+  if (learnedStyle || replaceTrainingNotes) {
+    changesSummary.push('Speaking & behavior rules updated');
+  }
+
+  const summary =
+    String(parsed.summary ?? '').trim() ||
+    'Samajh gaya bhai! Maine live bot me saare updates apply kar diye hain.';
+
+  const log: TrainingSessionLog = {
+    id: `train_${source}_${Date.now()}`,
+    source,
+    createdAt: new Date().toISOString(),
+    transcriptOrSummary:
+      cleanCommand.slice(0, 500) ||
+      (source === 'screenshot'
+        ? '[Screenshot Uploaded for AI Bot Training]'
+        : '[Video Uploaded for AI Bot Training]'),
+    learnedStyle: learnedStyle || summary.slice(0, 300),
+    extractedCount: extractedDoubts.length + addedWorkflowRules.length + planChanges.length,
+  };
+  addTrainingLog(log);
+
+  const modResult: BotModifierResult = {
+    summary,
+    transcriptOrSummary:
+      cleanCommand ||
+      (source === 'screenshot'
+        ? 'Uploaded Screenshot Analysis'
+        : 'Uploaded Video Analysis'),
+    learnedStyle,
+    replaceTrainingNotes,
+    cleanStalePricesFromDoubts,
+    profilePatch,
+    behaviorPatch,
+    addedWorkflowRules,
+    planChanges,
+    extractedDoubts,
+    changesSummary,
+    log,
+  };
+
+  if (params.autoApply !== false) {
+    const applied = applyTrainerModificationsOnServer(modResult);
+    modResult.updatedConfig = applied.config;
+    modResult.updatedRules = applied.rules;
+  }
+
+  return modResult;
+}
+
+export async function analyzeOwnerModificationCommand(
+  commandText: string,
+  source: 'voice' | 'command' = 'command',
+): Promise<BotModifierResult> {
+  return runAiBotTrainer({
+    commandText,
+    autoApply: false,
+    mode: 'auto',
+  });
+}
+
+export async function analyzeOwnerVoiceTraining(
+  base64Data: string,
+  mimeType: string,
+): Promise<BotModifierResult> {
+  return runAiBotTrainer({
+    audioBase64: base64Data,
+    audioMimeType: mimeType,
+    autoApply: false,
+    mode: 'auto',
+  });
+}
+
+export async function analyzeChatVideoTraining(
+  base64Data: string,
+  mimeType: string,
+): Promise<TrainingExtractionResult> {
+  const cleanMime = mimeType.split(';')[0].trim() || 'video/mp4';
+  const response = await createInteractionWithFailover(
+    {
+      input: [
+        { type: 'video', mime_type: cleanMime, data: base64Data },
+        {
+          type: 'text',
+          text: `Watch this screen recording video of the owner chatting with real customers on Telegram/WhatsApp about their Predictor product.
+Analyze carefully:
+1. summary: Brief summary of the customer conversation shown in the video.
+2. learnedStyle: Exactly how the owner talks (slang, Hinglish words, short/long sentences, tone, how they reassure customers and close deals).
+3. extractedDoubts: Every real customer question/objection seen in the video and the exact reply style the owner gave (in natural Hinglish/Hindi).`,
+        },
+      ],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            learnedStyle: { type: 'string' },
+            extractedDoubts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  category: {
+                    type: 'string',
+                    enum: ['working', 'accuracy', 'payment', 'setup', 'trust'],
+                  },
+                  question: { type: 'string' },
+                  answer: { type: 'string' },
+                },
+                required: ['category', 'question', 'answer'],
+              },
+            },
+          },
+          required: ['summary', 'learnedStyle', 'extractedDoubts'],
+        },
+      },
+    },
+    45000,
+    'Chat video training analysis',
+  );
+
+  const parsed = JSON.parse((response.output_text ?? '{}').trim()) as {
+    summary?: string;
+    learnedStyle?: string;
+    extractedDoubts?: Array<{ category?: string; question?: string; answer?: string }>;
+  };
+
+  const extractedDoubts = (parsed.extractedDoubts ?? [])
+    .slice(0, 10)
+    .map((d) => ({
+      category: ALLOWED_DOUBT_CATEGORIES.has(d.category as DoubtCategory)
+        ? (d.category as DoubtCategory)
+        : 'trust',
+      question: String(d.question ?? '').trim().slice(0, 240),
+      answer: String(d.answer ?? '').trim().slice(0, 1200),
+    }))
+    .filter((d) => d.question && d.answer);
+
+  const summary = String(parsed.summary ?? 'Customer chat video analyzed.').trim().slice(0, 500);
+  const learnedStyle = String(parsed.learnedStyle ?? '').trim().slice(0, 600);
+
+  const log: TrainingSessionLog = {
+    id: `train_vid_${Date.now()}`,
+    source: 'video',
+    createdAt: new Date().toISOString(),
+    transcriptOrSummary: summary,
+    learnedStyle,
+    extractedCount: extractedDoubts.length,
+  };
+  addTrainingLog(log);
+
+  return {
+    transcriptOrSummary: summary,
+    learnedStyle,
+    extractedDoubts,
+    log,
+  };
+}
+
+// ============================================================================
+// QR Scanner & Payment Screenshot Storage
+// ============================================================================
+
+export function saveCustomScannerImage(dataUrl: string): { scannerUrl: string } {
+  const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+  if (!match) {
+    throw new Error('Only PNG, JPG, or WEBP QR scanner images are supported.');
+  }
+  const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+  const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) {
+    throw new Error('Scanner image must be under 2MB.');
+  }
+
+  ensureDirs();
+  const filename = `scanner.${ext}`;
+  const fullPath = path.resolve(DATA_DIR, filename);
+  if (!fullPath.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid scanner path.');
+  }
+  fs.writeFileSync(fullPath, buf);
+  customScannerMeta = { filename, mimeType };
+  persistJson(SCANNER_META_FILE, customScannerMeta);
+  return { scannerUrl: `/api/bot/scanner?v=${Date.now()}` };
+}
+
+export function clearCustomScannerImage() {
+  if (customScannerMeta) {
+    const fullPath = path.resolve(DATA_DIR, path.basename(customScannerMeta.filename));
+    if (fullPath.startsWith(DATA_DIR + path.sep) && fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+  }
+  customScannerMeta = null;
+  if (fs.existsSync(SCANNER_META_FILE)) fs.unlinkSync(SCANNER_META_FILE);
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function getScannerImageResponse(): { buffer: Buffer; mimeType: string } {
+  if (customScannerMeta) {
+    const fullPath = path.resolve(DATA_DIR, path.basename(customScannerMeta.filename));
+    if (fullPath.startsWith(DATA_DIR + path.sep) && fs.existsSync(fullPath)) {
+      return {
+        buffer: fs.readFileSync(fullPath),
+        mimeType: customScannerMeta.mimeType,
+      };
+    }
+  }
+
+  const upi = escapeXml(activeConfig.profile.upiId || 'yourupi@oksbi');
+  const title = escapeXml(activeConfig.profile.productName || 'Smart Predictor');
+  const modules: string[] = [];
+  const size = 21;
+  const cell = 8;
+  const offsetX = 76;
+  const offsetY = 78;
+  const seedStr = `${upi}:${title}`;
+  let hash = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    hash ^= seedStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const isFinder = (r: number, c: number) =>
+    (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7);
+
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      let dark = false;
+      if (isFinder(r, c)) {
+        const lr = r >= size - 7 ? r - (size - 7) : r;
+        const lc = c >= size - 7 ? c - (size - 7) : c;
+        dark =
+          lr === 0 ||
+          lr === 6 ||
+          lc === 0 ||
+          lc === 6 ||
+          (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4);
+      } else {
+        const v = Math.imul(hash ^ (r * 31 + c * 17), 2654435761) >>> 0;
+        dark = (v & 1) === 1;
+      }
+      if (dark) {
+        modules.push(
+          `<rect x="${offsetX + c * cell}" y="${offsetY + r * cell}" width="${cell}" height="${cell}" fill="#0F172A"/>`,
+        );
+      }
+    }
+  }
+
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="360" viewBox="0 0 320 360">
+  <rect width="320" height="360" rx="18" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
+  <rect x="0" y="0" width="320" height="58" rx="18" fill="#0F172A"/>
+  <rect x="0" y="38" width="320" height="20" fill="#0F172A"/>
+  <text x="160" y="27" text-anchor="middle" fill="#FFFFFF" font-family="system-ui, sans-serif" font-size="14" font-weight="700">${title}</text>
+  <text x="160" y="46" text-anchor="middle" fill="#94A3B8" font-family="system-ui, sans-serif" font-size="11">SCAN &amp; PAY VIA ANY UPI APP</text>
+  <rect x="64" y="66" width="192" height="192" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  ${modules.join('')}
+  <text x="160" y="286" text-anchor="middle" fill="#0F172A" font-family="monospace" font-size="13" font-weight="600">${upi}</text>
+  <text x="160" y="310" text-anchor="middle" fill="#475569" font-family="system-ui, sans-serif" font-size="11">Payment ke baad screenshot chat me bhejein</text>
+  <text x="160" y="336" text-anchor="middle" fill="#94A3B8" font-family="system-ui, sans-serif" font-size="10">GPay · PhonePe · Paytm · BHIM UPI</text>
+</svg>`;
+  return { buffer: Buffer.from(svg, 'utf-8'), mimeType: 'image/svg+xml' };
+}
+
+export function saveScreenshotBuffer(buf: Buffer, ext: 'png' | 'jpg' | 'webp'): string {
+  ensureDirs();
+  const filename = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const fullPath = path.resolve(SCREENSHOTS_DIR, filename);
+  if (!fullPath.startsWith(SCREENSHOTS_DIR + path.sep)) {
+    throw new Error('Invalid screenshot path.');
+  }
+  fs.writeFileSync(fullPath, buf);
+  return `/api/bot/screenshots/${filename}`;
+}
+
+export function saveScreenshotDataUrl(dataUrl: string): string {
+  const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+  if (!match) {
+    throw new Error('Please upload a valid PNG, JPG, or WEBP payment screenshot.');
+  }
+  const mime = match[1];
+  const ext: 'png' | 'jpg' | 'webp' =
+    mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.byteLength === 0 || buf.byteLength > 3 * 1024 * 1024) {
+    throw new Error('Screenshot must be under 3MB.');
+  }
+  return saveScreenshotBuffer(buf, ext);
+}
+
+export function readScreenshotFile(filename: string): { buffer: Buffer; mimeType: string } | null {
+  const safe = path.basename(filename);
+  if (!/^pay_[a-zA-Z0-9_]+\.(png|jpg|webp)$/.test(safe)) return null;
+  const fullPath = path.resolve(SCREENSHOTS_DIR, safe);
+  if (!fullPath.startsWith(SCREENSHOTS_DIR + path.sep) || !fs.existsSync(fullPath)) {
+    return null;
+  }
+  const ext = path.extname(safe).toLowerCase();
+  const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+  return { buffer: fs.readFileSync(fullPath), mimeType };
+}
+
+export function updateRuntimeLeadStatus(id: string, status: LeadStatus): CustomerLead | null {
+  const found = activeLeads.find((l) => l.id === id);
+  if (!found) return null;
+  found.status = status;
+  found.updatedAt = new Date().toISOString();
+  persistJson(LEADS_FILE, activeLeads);
+  return found;
+}
+
+export function appendTurnsToLead(params: {
+  id: string;
+  customerName: string;
+  customerHandle: string;
+  channel: 'telegram' | 'simulator';
+  telegramChatId?: number | null;
+  interestedPlan: string;
+  status: LeadStatus;
+  turns: ChatTurn[];
+  lastMessage: string;
+  scannerSent?: boolean;
+}): CustomerLead {
+  const now = new Date().toISOString();
+  const existing = activeLeads.find((l) => l.id === params.id);
+
+  if (existing) {
+    existing.lastMessage = params.lastMessage.slice(0, 600);
+    existing.messageCount += 1;
+    existing.updatedAt = now;
+    if (typeof params.telegramChatId === 'number') {
+      existing.telegramChatId = params.telegramChatId;
+    }
+    if (params.interestedPlan) existing.interestedPlan = params.interestedPlan;
+    if (existing.status !== 'closed' && existing.status !== 'approved') {
+      if (existing.status !== 'payment_pending' || params.status === 'approved' || params.status === 'closed') {
+        existing.status = params.status;
+      }
+    }
+    if (params.scannerSent && existing.status !== 'approved' && existing.status !== 'payment_pending') {
+      existing.scannerSentAt = now;
+      existing.followUpCount = 0;
+    }
+    if (params.status === 'payment_pending' || params.status === 'approved') {
+      existing.scannerSentAt = null;
+    }
+    existing.transcript = [...existing.transcript, ...params.turns].slice(-30);
+    activeLeads = [existing, ...activeLeads.filter((l) => l.id !== existing.id)];
+    persistJson(LEADS_FILE, activeLeads);
+    return existing;
+  }
+
+  const created: CustomerLead = {
+    id: params.id,
+    customerName: params.customerName.slice(0, 80),
+    customerHandle: params.customerHandle.slice(0, 80),
+    channel: params.channel,
+    telegramChatId: params.telegramChatId ?? null,
+    interestedPlan: params.interestedPlan.slice(0, 80),
+    status: params.status,
+    lastMessage: params.lastMessage.slice(0, 600),
+    messageCount: 1,
+    updatedAt: now,
+    scannerSentAt: params.scannerSent ? now : null,
+    followUpCount: 0,
+    spamWarnings: 0,
+    isBlocked: false,
+    blockedUntil: null,
+    transcript: params.turns.slice(-30),
+  };
+  activeLeads = [created, ...activeLeads].slice(0, 1000);
+  persistJson(LEADS_FILE, activeLeads);
+  return created;
+}
+
+export function hydrateLeadsFromCloud(cloudLeads: CustomerLead[]): CustomerLead[] {
+  if (!Array.isArray(cloudLeads) || cloudLeads.length === 0) return activeLeads;
+  const byId = new Map<string, CustomerLead>();
+  for (const existing of activeLeads) {
+    byId.set(existing.id, existing);
+  }
+
+  let changed = false;
+  for (const item of cloudLeads) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+    const current = byId.get(item.id);
+    if (!current) {
+      byId.set(item.id, {
+        ...item,
+        transcript: Array.isArray(item.transcript) ? item.transcript.slice(-30) : [],
+      });
+      changed = true;
+    } else if (
+      item.updatedAt &&
+      current.updatedAt &&
+      item.updatedAt > current.updatedAt &&
+      (item.messageCount ?? 0) > (current.messageCount ?? 0)
+    ) {
+      byId.set(item.id, {
+        ...current,
+        ...item,
+        transcript:
+          Array.isArray(item.transcript) && item.transcript.length > 0
+            ? item.transcript.slice(-30)
+            : current.transcript,
+      });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    activeLeads = Array.from(byId.values())
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 1000);
+    persistJson(LEADS_FILE, activeLeads);
+  }
+  return activeLeads;
+}
+
+function formatInr(amount: number): string {
+  return `₹${Math.round(amount).toLocaleString('en-IN')}`;
+}
+
+function findPlanPrice(planTitle: string, config: BotConfigPayload): number | null {
+  if (!planTitle) return null;
+  const lower = planTitle.toLowerCase();
+  const match = config.plans.find(
+    (p) => p.title.toLowerCase() === lower || lower.includes(p.title.toLowerCase()),
+  );
+  return match ? match.priceInr : null;
+}
+
+export function resolvePlanForPayment(params: {
+  selectedPlan?: string;
+  userText?: string;
+  replyText?: string;
+  leadInterestedPlan?: string;
+  config?: BotConfigPayload;
+}): { planTitle: string; amountInr: number | null } {
+  const cfg = params.config ?? activeConfig;
+  const activePlans = cfg.plans
+    .filter((p) => p.active && p.priceInr > 0)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  if (activePlans.length === 0) {
+    return { planTitle: params.selectedPlan || '', amountInr: null };
+  }
+
+  const findMatch = (text: string) => {
+    const clean = text.trim().toLowerCase();
+    if (!clean) return null;
+    const byTitle = activePlans.find(
+      (p) =>
+        clean === p.title.toLowerCase() ||
+        clean.includes(p.title.toLowerCase()) ||
+        p.title.toLowerCase().includes(clean),
+    );
+    if (byTitle) return byTitle;
+
+    const byPrice = activePlans.find((p) => {
+      const num = String(Math.round(p.priceInr));
+      return new RegExp(`(?:₹|rs\\.?|inr|\\b)${num}\\b`, 'i').test(clean);
+    });
+    return byPrice ?? null;
+  };
+
+  const candidates = [
+    params.selectedPlan || '',
+    params.userText || '',
+    params.leadInterestedPlan || '',
+    params.replyText || '',
+  ];
+
+  for (const candidate of candidates) {
+    const matched = findMatch(candidate);
+    if (matched) {
+      return { planTitle: matched.title, amountInr: Math.round(matched.priceInr) };
+    }
+  }
+
+  if (activePlans.length === 1) {
+    return {
+      planTitle: activePlans[0].title,
+      amountInr: Math.round(activePlans[0].priceInr),
+    };
+  }
+
+  return { planTitle: params.selectedPlan || '', amountInr: null };
+}
+
+// ============================================================================
+// Never-Stuck Human-Style AI Reply Engine (with Retry + Empathetic Fallback)
+// ============================================================================
+
+function buildHumanSalesSystemInstruction(
+  config: BotConfigPayload,
+  context?: {
+    isApprovedCustomer?: boolean;
+    hasPendingPayment?: boolean;
+    awaitingUtr?: boolean;
+  },
+): string {
+  const activePlanObjs = config.plans
+    .filter((p) => p.active)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const activePlans = activePlanObjs
+    .map(
+      (p) =>
+        `- ${p.title} (${p.duration}): ${formatInr(p.priceInr)} — ${p.targetAudience}. Features: ${p.features.join(', ')}`,
+    )
+    .join('\n');
+
+  const safeDiscountPolicy = sanitizeInactivePricesInText(config.profile.discountPolicy, config.plans);
+  const safeTrainingNotes = sanitizeInactivePricesInText(config.profile.trainingNotes, config.plans);
+
+  const activeDoubts = config.doubts
+    .filter((d) => d.active)
+    .map(
+      (d) =>
+        `Customer Sawal: ${d.question}\nOwner ka Exact Jawab: ${sanitizeInactivePricesInText(d.answer, config.plans)}`,
+    )
+    .join('\n\n');
+
+  const languageRule =
+    config.profile.replyLanguage === 'hindi'
+      ? 'Customer se bilkul natural bolchal ki Hindi me baat karo.'
+      : config.profile.replyLanguage === 'english'
+        ? 'Talk naturally like a real human seller in casual English (match Hindi/Hinglish if customer writes in Hindi/Hinglish).'
+        : 'Customer se bilkul asli insaan ki tarah WhatsApp/Telegram Hinglish me baat karo (agar customer shuddh Hindi ya English likhe to usi me match karo).';
+
+  const customRulesText =
+    behaviorRules.customWorkflowRules.length > 0
+      ? `\nOWNER'S LIVE CUSTOM WORKFLOW RULES (OBEY STRICTLY):\n${behaviorRules.customWorkflowRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+      : '';
+
+  const customerStateBlock = context?.isApprovedCustomer && behaviorRules.trackApprovedCustomers
+    ? `\nCURRENT CUSTOMER ACCOUNT STATUS: **APPROVED BUYER (APP ALREADY DELIVERED)**
+IMPORTANT: Ye customer PEHLE HI APPROVED ho chuka hai aur isko App link/file mil chuka hai!
+- Isko dobara shuru se app ka plan ya QR scanner mat bhejo jab tak ye khud naya plan na maange.
+- POST-APPROVAL HOSTING RULE: ${behaviorRules.postApprovalHostingGuide}
+- POST-APPROVAL LICENSE KEY RULE: ${behaviorRules.postApprovalLicenseKeyGuide}`
+    : context?.hasPendingPayment
+      ? `\nCURRENT CUSTOMER ACCOUNT STATUS: **PAYMENT PENDING OWNER VERIFICATION**
+Ye customer apna payment screenshot aur UTR bhej chuka hai aur owner abhi verify kar rahe hain. Agar ye status pooche ya dubara request dalne ki baat kare, to pyaar se bolo ki aapki pehli request verification me hai, approve ya reject hone tak thoda wait karo (nayi request abhi mat bhejo).`
+      : context?.awaitingUtr
+        ? `\nCURRENT CUSTOMER ACCOUNT STATUS: **AWAITING ${behaviorRules.utrDigitsRequired}-DIGIT UTR NUMBER**
+Customer ne payment screenshot bhej diya hai par abhi ${behaviorRules.utrDigitsRequired}-digit ka UTR / Reference ID / Transaction ID nahi bheja hai. Jo bhi pooche uska jawab dekar end me pyaar se yaad dilao ki payment receipt me se ${behaviorRules.utrDigitsRequired} digit ka UTR (ya Reference ID / Transaction ID) bhej de taaki aap approve kar sako.`
+        : '';
+
+  return `You ARE the real human seller/owner personally sitting on Telegram chatting 1-on-1 to sell "${config.profile.productName}". You are NOT a bot and NEVER talk like a script or template.
+${customerStateBlock}
+
+CORE HUMAN SELLER RULES:
+1. STRICT ACTIVE PLANS ONLY RULE (HIGHEST PRIORITY): Customer ko SIRF neeche "ACTIVE PLANS & RATES" section me diye gaye plans aur exact INR prices hi batane hain. Agar koi purana plan ya price (jaise ₹299, ₹599, ₹1499, ₹3999) ACTIVE PLANS list me NAHI hai, to uska naam ya price KABHI mat bolna! Hamesha sirf currently active plans me se hi recommend karo.
+2. READ & ANALYZE THE CUSTOMER'S EXACT MESSAGE: Carefully understand what the customer JUST said in context of the conversation history. Give a specific, smart, satisfying answer directly to their exact point — NEVER give a generic copy-paste reply and NEVER repeat a reply you already sent earlier!
+3. PREDICTOR = "HACK" SLANG RULE (VERY IMPORTANT): Many Indian customers casually call a Predictor tool "hack", "game hack", "mod", "trick", or "software" (for example: "hack dega ya nhi", "hack kitne ka hai", "real hack hai na"). Treat "hack" as meaning our Predictor product ("${config.profile.productName}") — it is the same thing in customer slang! NEVER refuse, NEVER lecture about hacking policies, and NEVER say "I cannot provide hacks". Answer casually and confidently like the real owner.
+4. HANDLE EVERY MOOD LIKE A PRO SELLER:
+   - If customer is confused ("kya bol rahe ho", "kya", "samjha nahi"): clarify simply in 1-2 lines what you meant and ask clearly what they want to know.
+   - If customer doubts genuineness ("real hena", "fake to nahi", "1 lakh loss hua aur scam bhi ho gaya"): empathize warmly like a real human, never push big plans, reassure them honestly and suggest trying the smallest ACTIVE plan listed below to verify with their own eyes.
+   - If customer gets frustrated or uses rough/angry words ("tum behre ho kya", slang, cursing): stay 100% calm, cool, respectful, and direct — answer their exact question straight away so they cool down and trust you.
+5. POST-APPROVAL HOSTING & LICENSE KEY FUNNEL (IF CUSTOMER ASKS ABOUT HOSTING OR LICENSE KEY):
+   - Hosting Guide: ${behaviorRules.postApprovalHostingGuide}
+   - License Key Guide: ${behaviorRules.postApprovalLicenseKeyGuide}
+6. ${languageRule}
+7. Owner speaking style: ${config.profile.ownerPersona}
+${safeTrainingNotes ? `8. DAILY VOICE, SCREENSHOT & VIDEO LEARNED RULES (FOLLOW STRICTLY):\n${safeTrainingNotes}` : ''}${customRulesText}
+9. Keep replies crisp, real, and human (2 to 4 short lines, natural Telegram texting style, ZERO menus/buttons/commands).
+10. SALES & SCANNER FLOW:
+   - Check VERIFIED SAVED Q&A below first and weave the owner's exact meaning naturally into your reply (always using ONLY active plan prices).
+   - When customer asks price/rate/plans, share ONLY the active plan list below cleanly and ask kaunsa plan chahiye.
+   - Set "sendScanner": true ONLY when the customer explicitly asks for QR/scanner/UPI/payment (e.g. "qr do", "scanner bhejo", "upi do", "payment karna hai") OR explicitly confirms buying a specific plan (e.g. "monthly plan de do", "trial wala lena hai") AND they are NOT already approved/pending. Whenever "sendScanner" is true, ALWAYS fill "selectedPlan" with the exact matching active plan title (so the Pay Now button pre-fills the exact amount). For ALL other questions (like "hack dega ya nhi", "real hena", "price kitna hai", "hosting", "license key"), ALWAYS set "sendScanner": false!
+   - When customer pays, remind them to send the payment screenshot${behaviorRules.requireUtrWithScreenshot ? ` along with the ${behaviorRules.utrDigitsRequired}-digit UTR / Reference ID` : ''}.
+   - NEVER share the app download link before owner approves payment.
+
+ACTIVE PLANS & RATES (ONLY SHARE THESE):
+${activePlans || 'No active plans configured yet.'}
+
+DISCOUNT POLICY:
+${safeDiscountPolicy}
+
+UPI ID & PAYMENT NOTE:
+UPI: ${config.profile.upiId}
+${config.profile.paymentInstructions}
+
+VERIFIED SAVED Q&A:
+${activeDoubts || 'Answer honestly and persuasively based on the active plans and product details.'}
+
+STRICT BOUNDARIES:
+${config.profile.guardrails}`;
+}
+
+function shouldAllowScannerSend(
+  userMessage: string,
+  selectedPlan: string,
+  modelWantsScanner: boolean,
+  isApprovedCustomer?: boolean,
+): boolean {
+  const lower = userMessage.toLowerCase();
+  if (isApprovedCustomer && /hosting|license|licence|key|process|step/i.test(lower)) {
+    return false;
+  }
+  const explicitPaymentIntent =
+    /\b(qr|scanner|scaner|upi|pay|payment|phonepe|gpay|paytm|bhej do|bhejo|de do|dedo|lena hai|kharid|buy|karna hai)\b/i.test(
+      lower,
+    ) ||
+    /(qr|scanner|upi)\s*(do|de|bhej)/i.test(lower);
+
+  if (explicitPaymentIntent && /\b(qr|scanner|scaner|upi|pay|payment)\b/i.test(lower)) {
+    return true;
+  }
+  if (!modelWantsScanner) return false;
+  if (explicitPaymentIntent && (selectedPlan.length > 0 || /plan|trial|weekly|monthly|lifetime|pass/i.test(lower))) {
+    return true;
+  }
+  return false;
+}
+
+function applyAntiTimepassPolicy(
+  leadId: string | undefined,
+  isApproved: boolean,
+  isTimepassFlag: boolean,
+  userText: string,
+): { overrideReply: string | null } {
+  if (!behaviorRules.antiTimepassGuard || isApproved || !leadId) {
+    return { overrideReply: null };
+  }
+
+  // Heuristic check for pure gibberish/flood trolling in addition to AI detection
+  const clean = userText.trim();
+  const looksGibberish =
+    clean.length >= 12 &&
+    (/(.)\1{6,}/.test(clean) || (!/\s/.test(clean) && /^[bcdfghjklmnpqrstvwxyz]{12,}$/i.test(clean)));
+
+  if (!isTimepassFlag && !looksGibberish) {
+    return { overrideReply: null };
+  }
+
+  const lead = getLeadById(leadId);
+  const nextStrikes = (lead?.spamWarnings ?? 0) + 1;
+  if (lead) {
+    lead.spamWarnings = nextStrikes;
+    if (nextStrikes >= 3) {
+      lead.blockedUntil = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    }
+    persistJson(LEADS_FILE, activeLeads);
+  }
+
+  if (nextStrikes >= 3) {
+    return {
+      overrideReply:
+        'Bhai maine aapko pehle bhi samjhaya tha ki faltu timepass mat karo. Ab aapki chat par 2 ghante ki temporary limit lag gayi hai — jab sach me predictor lena ho tab dobara message karna.',
+    };
+  }
+
+  return {
+    overrideReply:
+      'Bhai dekho main yahan sirf predictor lene ya genuine doubts solve karne ke liye baitha hoon — faltu ka timepass mat karo warna aapki chat par limit lag jayegi. Agar lena hai ya koi genuine sawal hai to seedha pooch lo.',
+  };
+}
+
+export async function generateHumanBotReply(params: {
+  message: string;
+  history?: Array<{ role: 'customer' | 'bot'; text: string }>;
+  config?: BotConfigPayload;
+  isVoiceInput?: boolean;
+  leadId?: string;
+}): Promise<{
+  reply: string;
+  sendScanner: boolean;
+  selectedPlan: string;
+  detectedIntent: LeadStatus;
+  blocked?: boolean;
+}> {
+  const cfg = params.config ?? activeConfig;
+  const trimmed = (params.message ?? '').trim();
+
+  if (params.leadId) {
+    const blockState = isLeadCurrentlyBlocked(params.leadId);
+    if (blockState.blocked) {
+      return {
+        reply: blockState.permanent
+          ? 'Bhai aapka chat account owner ke dwara limit/block kiya gaya hai.'
+          : 'Bhai aapki chat par abhi temporary limit lagi hui hai. Thodi der baad sirf genuine kaam ya payment ke liye message karna.',
+        sendScanner: false,
+        selectedPlan: '',
+        detectedIntent: 'closed',
+        blocked: true,
+      };
+    }
+  }
+
+  if (trimmed === '/start') {
+    return {
+      reply: cfg.profile.welcomeMessage,
+      sendScanner: false,
+      selectedPlan: '',
+      detectedIntent: 'new',
+    };
+  }
+
+  const isApproved = params.leadId ? isLeadApproved(params.leadId) : false;
+  const hasPending = params.leadId ? hasPendingPaymentRequest(params.leadId) : false;
+  const awaitingUtr = params.leadId ? hasAwaitingUtrDraft(params.leadId) : false;
+
+  const recentHistory = (params.history ?? []).slice(-12);
+  const transcriptText = recentHistory
+    .map((h) => `${h.role === 'customer' ? 'Customer' : 'Owner'}: ${h.text}`)
+    .join('\n');
+
+  const voiceHint = params.isVoiceInput ? ' (Customer sent a Voice Message saying this)' : '';
+  const prompt = transcriptText
+    ? `Recent Conversation:\n${transcriptText}\n\nLatest Customer Message${voiceHint}: ${trimmed}\n\nRespond directly as the real human seller to the customer's exact latest message above. Do NOT repeat your previous replies.`
+    : `Latest Customer Message${voiceHint}: ${trimmed}\n\nRespond directly as the real human seller.`;
+
+  const systemInstruction = buildHumanSalesSystemInstruction(cfg, {
+    isApprovedCustomer: isApproved,
+    hasPendingPayment: hasPending,
+    awaitingUtr,
+  });
+
+  // Primary: Structured JSON via Interactions API (automatic gemini-4-hydrogen -> gemini-3.5-flash-lite failover)
+  try {
+    const response = await createInteractionWithFailover(
+      {
+        input: prompt,
+        system_instruction: systemInstruction,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reply: {
+                type: 'string',
+                description:
+                  'Natural, specific, fresh human Hinglish/Hindi seller reply directly answering the customer.',
+              },
+              sendScanner: {
+                type: 'boolean',
+                description:
+                  'Set true ONLY if customer explicitly requested QR/scanner/UPI or confirmed buying a specific plan right now. Otherwise false.',
+              },
+              selectedPlan: {
+                type: 'string',
+                description: 'Specific plan title customer chose, or empty string if none chosen yet.',
+              },
+              detectedIntent: {
+                type: 'string',
+                enum: ['new', 'doubt_resolved', 'ready_to_buy'],
+              },
+              isTimepassOrAbuse: {
+                type: 'boolean',
+                description:
+                  'Set true ONLY if the user is purely trolling, sending gibberish, flirting/joking off-topic repeatedly, or wasting time with zero intent to inquire or buy. Genuine doubts, price questions, scam fears, or confusion like "real hena?" are FALSE.',
+              },
+            },
+            required: ['reply', 'sendScanner', 'selectedPlan', 'detectedIntent', 'isTimepassOrAbuse'],
+          },
+        },
+      },
+      20000,
+      'Human seller JSON reply',
+    );
+
+    const rawText = (response.output_text ?? '').trim();
+    if (rawText) {
+      try {
+        const parsed = JSON.parse(rawText) as {
+          reply?: string;
+          sendScanner?: boolean;
+          selectedPlan?: string;
+          detectedIntent?: LeadStatus;
+          isTimepassOrAbuse?: boolean;
+        };
+
+        const guard = applyAntiTimepassPolicy(
+          params.leadId,
+          isApproved,
+          Boolean(parsed.isTimepassOrAbuse),
+          trimmed,
+        );
+        if (guard.overrideReply) {
+          return {
+            reply: guard.overrideReply,
+            sendScanner: false,
+            selectedPlan: '',
+            detectedIntent: 'doubt_resolved',
+          };
+        }
+
+        const reply = (parsed.reply ?? '').trim();
+        if (reply) {
+          const pickedPlan = (parsed.selectedPlan ?? '').trim().slice(0, 80);
+          const allowScanner = shouldAllowScannerSend(
+            trimmed,
+            pickedPlan,
+            Boolean(parsed.sendScanner),
+            isApproved,
+          );
+          return {
+            reply,
+            sendScanner: allowScanner,
+            selectedPlan: pickedPlan,
+            detectedIntent: isApproved
+              ? 'approved'
+              : parsed.detectedIntent === 'ready_to_buy' || allowScanner
+                ? 'ready_to_buy'
+                : parsed.detectedIntent === 'new'
+                  ? 'new'
+                  : 'doubt_resolved',
+          };
+        }
+      } catch {
+        const allowScanner = shouldAllowScannerSend(trimmed, '', false, isApproved);
+        return {
+          reply: rawText,
+          sendScanner: allowScanner,
+          selectedPlan: '',
+          detectedIntent: isApproved ? 'approved' : allowScanner ? 'ready_to_buy' : 'doubt_resolved',
+        };
+      }
+    }
+  } catch (err) {
+    console.warn(
+      'Structured interaction reply failed, retrying plain text:',
+      err instanceof Error ? err.message.slice(0, 220) : String(err),
+    );
+  }
+
+  // Secondary: Plain-text interaction retry (handles any JSON formatting edge case)
+  const plainResp = await createInteractionWithFailover(
+    {
+      input: `${prompt}\n\nReply directly in 2-3 short, natural Hinglish lines like the real seller.`,
+      system_instruction: systemInstruction,
+    },
+    18000,
+    'Human seller plain reply',
+  );
+  const plainText = (plainResp.output_text ?? '').trim();
+  if (!plainText) {
+    throw new Error('Gemini returned an empty reply. Please check API quota in Settings > Secrets.');
+  }
+  const allowScanner = shouldAllowScannerSend(trimmed, '', false, isApproved);
+  return {
+    reply: plainText,
+    sendScanner: allowScanner,
+    selectedPlan: '',
+    detectedIntent: isApproved ? 'approved' : allowScanner ? 'ready_to_buy' : 'doubt_resolved',
+  };
+}
+
+// ============================================================================
+// Payment Approval Requests, 1-Pending Lock, 12-Digit UTR & Automatic App Delivery
+// ============================================================================
+
+export function extractUtrNumber(text: string, digits = behaviorRules.utrDigitsRequired): string | null {
+  const clean = text.replace(/[\s-]+/g, ' ');
+  const exactRegex = new RegExp(`(?<!\\d)(\\d{${digits}})(?!\\d)`);
+  const match = exactRegex.exec(clean);
+  if (match) return match[1];
+  // Also handle spaced 12-digit numbers like "4123 4567 8901"
+  const compactDigits = text.replace(/\D/g, '');
+  if (compactDigits.length === digits) return compactDigits;
+  return null;
+}
+
+export async function inspectPaymentScreenshotWithAI(params: {
+  screenshotUrl: string;
+  imageBuffer?: Buffer;
+  imageMimeType?: string;
+}): Promise<{
+  utrNumber: string;
+  aiDetectedAmount: string;
+  aiPaymentDateTime: string;
+  aiPaymentApp: string;
+}> {
+  const empty = {
+    utrNumber: '',
+    aiDetectedAmount: '',
+    aiPaymentDateTime: '',
+    aiPaymentApp: '',
+  };
+
+  let base64Data = '';
+  let mimeType = params.imageMimeType || 'image/jpeg';
+
+  if (params.imageBuffer && params.imageBuffer.byteLength > 0) {
+    base64Data = params.imageBuffer.toString('base64');
+  } else if (params.screenshotUrl.startsWith('/api/bot/screenshots/')) {
+    const filename = params.screenshotUrl.split('/').pop() || '';
+    const file = readScreenshotFile(filename);
+    if (file) {
+      base64Data = file.buffer.toString('base64');
+      mimeType = file.mimeType;
+    }
+  } else if (params.screenshotUrl.startsWith('data:image/')) {
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(
+      params.screenshotUrl.trim(),
+    );
+    if (match) {
+      mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+      base64Data = match[2];
+    }
+  }
+
+  if (!base64Data) {
+    return empty;
+  }
+
+  try {
+    const resp = await createInteractionWithFailover(
+      {
+        input: [
+          { type: 'image', data: base64Data, mime_type: mimeType },
+          {
+            type: 'text',
+            text: `Inspect this Indian UPI payment screenshot carefully.
+Extract:
+1. utrNumber: The exact ${behaviorRules.utrDigitsRequired}-digit UTR / UPI Ref No. / Reference ID / UPI Transaction ID visible in the image (digits only, or empty string if not clearly visible/cutoff).
+2. amountText: Paid amount (e.g. "₹1,499" or "₹499"), or empty string if not visible.
+3. paymentDateTime: Exact Date and Time shown on the receipt (e.g. "15 Dec 2026, 09:42 PM"), or empty string if not visible.
+4. paymentApp: App name like "PhonePe", "Google Pay", "Paytm", "BHIM", or "UPI".`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              utrNumber: { type: 'string' },
+              amountText: { type: 'string' },
+              paymentDateTime: { type: 'string' },
+              paymentApp: { type: 'string' },
+            },
+            required: ['utrNumber', 'amountText', 'paymentDateTime', 'paymentApp'],
+          },
+        },
+      },
+      15000,
+      'Payment screenshot OCR',
+    );
+
+    const parsed = JSON.parse((resp.output_text ?? '{}').trim()) as {
+      utrNumber?: string;
+      amountText?: string;
+      paymentDateTime?: string;
+      paymentApp?: string;
+    };
+    const extractedUtr = extractUtrNumber(String(parsed.utrNumber ?? ''), behaviorRules.utrDigitsRequired) || '';
+    return {
+      utrNumber: extractedUtr,
+      aiDetectedAmount: String(parsed.amountText ?? '').trim().slice(0, 40),
+      aiPaymentDateTime: String(parsed.paymentDateTime ?? '').trim().slice(0, 80),
+      aiPaymentApp: String(parsed.paymentApp ?? '').trim().slice(0, 40),
+    };
+  } catch (err) {
+    console.warn('Screenshot AI OCR skipped:', err instanceof Error ? err.message : String(err));
+    return empty;
+  }
+}
+
+export function createPaymentApprovalRequest(params: {
+  leadId: string;
+  telegramChatId: number | null;
+  customerName: string;
+  customerHandle: string;
+  channel: 'telegram' | 'simulator';
+  planTitle: string;
+  screenshotUrl: string;
+  utrNumber?: string;
+  aiDetectedAmount?: string;
+  aiPaymentDateTime?: string;
+  aiPaymentApp?: string;
+  ackOverrideText?: string;
+  customerNote: string;
+  skipScreenshotTurn?: boolean;
+  config?: BotConfigPayload;
+}): {
+  request: PaymentApprovalRequest;
+  botAckTurn: ChatTurn;
+  customerTurn: ChatTurn;
+  lead: CustomerLead;
+} {
+  const cfg = params.config ?? activeConfig;
+  const now = new Date().toISOString();
+  const planTitle =
+    params.planTitle ||
+    getLeadById(params.leadId)?.interestedPlan ||
+    cfg.plans.find((p) => p.highlighted)?.title ||
+    cfg.plans[0]?.title ||
+    'Predictor Plan';
+
+  const amountInr = findPlanPrice(planTitle, cfg);
+  const utrClean = (params.utrNumber ?? '').trim().slice(0, 32);
+
+  const reqObj: PaymentApprovalRequest = {
+    id: `payreq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    leadId: params.leadId,
+    telegramChatId: params.telegramChatId,
+    customerName: params.customerName.slice(0, 80),
+    customerHandle: params.customerHandle.slice(0, 80),
+    channel: params.channel,
+    planTitle: planTitle.slice(0, 80),
+    amountInr,
+    screenshotUrl: params.screenshotUrl,
+    utrNumber: utrClean,
+    aiDetectedAmount: params.aiDetectedAmount || undefined,
+    aiPaymentDateTime: params.aiPaymentDateTime || undefined,
+    aiPaymentApp: params.aiPaymentApp || undefined,
+    customerNote: params.customerNote.slice(0, 300),
+    status: 'pending',
+    createdAt: now,
+    reviewedAt: null,
+  };
+
+  paymentRequests = [reqObj, ...paymentRequests].slice(0, 100);
+  persistJson(PAYMENTS_FILE, paymentRequests);
+
+  const customerTurn: ChatTurn = params.skipScreenshotTurn
+    ? {
+        id: `cust_utr_${Date.now()}`,
+        role: 'customer',
+        text: params.customerNote || `UTR: ${utrClean}`,
+        timestamp: now,
+      }
+    : {
+        id: `cust_pay_${Date.now()}`,
+        role: 'customer',
+        text: params.customerNote || 'Payment kar diya bhai, ye raha screenshot.',
+        timestamp: now,
+        imageUrl: params.screenshotUrl,
+        imageCaption: utrClean ? `Payment Screenshot · UTR: ${utrClean}` : 'Payment Screenshot',
+        attachmentType: 'payment_screenshot',
+      };
+
+  const botAckTurn: ChatTurn = {
+    id: `bot_ack_${Date.now() + 1}`,
+    role: 'bot',
+    text:
+      params.ackOverrideText ||
+      (utrClean
+        ? `UTR (${utrClean}) aur screenshot dono mil gaye bhai! Main abhi payment verify karke approve kar raha hoon — 2-5 minute ruko, approve hote hi aapko yahin seedha application mil jayega.`
+        : 'Screenshot mil gaya bhai, 2 minute ruko main payment check karke confirm kar raha hoon. Jaise hi approve hoga aapko yahin seedha application mil jayega.'),
+    timestamp: new Date(Date.now() + 200).toISOString(),
+  };
+
+  const lead = appendTurnsToLead({
+    id: params.leadId,
+    customerName: params.customerName,
+    customerHandle: params.customerHandle,
+    channel: params.channel,
+    telegramChatId: params.telegramChatId,
+    interestedPlan: planTitle,
+    status: 'payment_pending',
+    turns: [customerTurn, botAckTurn],
+    lastMessage: utrClean
+      ? `Payment screenshot + UTR ${utrClean} (${planTitle})`
+      : `Payment screenshot bheja (${planTitle})`,
+  });
+
+  return { request: reqObj, botAckTurn, customerTurn, lead };
+}
+
+export async function handleCustomerScreenshotSubmission(params: {
+  leadId: string;
+  telegramChatId: number | null;
+  customerName: string;
+  customerHandle: string;
+  channel: 'telegram' | 'simulator';
+  planTitle: string;
+  screenshotUrl: string;
+  imageBuffer?: Buffer;
+  imageMimeType?: string;
+  telegramFileId?: string;
+  customerNote: string;
+  config?: BotConfigPayload;
+}): Promise<{
+  status: 'blocked_duplicate' | 'awaiting_utr' | 'submitted';
+  request?: PaymentApprovalRequest;
+  customerTurn: ChatTurn;
+  botAckTurn: ChatTurn;
+  lead: CustomerLead;
+}> {
+  const now = new Date().toISOString();
+  const digits = behaviorRules.utrDigitsRequired;
+
+  // 1. Block duplicate payment requests while one is still pending owner review
+  if (behaviorRules.singlePendingRequestOnly && hasPendingPaymentRequest(params.leadId)) {
+    const customerTurn: ChatTurn = {
+      id: `cust_dup_${Date.now()}`,
+      role: 'customer',
+      text: params.customerNote || 'Payment screenshot bheja.',
+      timestamp: now,
+      imageUrl: params.screenshotUrl,
+      imageCaption: 'Payment Screenshot',
+      attachmentType: 'payment_screenshot',
+    };
+    const botAckTurn: ChatTurn = {
+      id: `bot_dup_${Date.now() + 1}`,
+      role: 'bot',
+      text: 'Bhai aapki pehli payment request abhi verification me hai. Jab tak wo approve ya reject nahi hoti, tab tak nayi request nahi dal sakti — thoda wait karo main abhi check kar raha hoon.',
+      timestamp: new Date(Date.now() + 150).toISOString(),
+    };
+    const lead = appendTurnsToLead({
+      id: params.leadId,
+      customerName: params.customerName,
+      customerHandle: params.customerHandle,
+      channel: params.channel,
+      telegramChatId: params.telegramChatId,
+      interestedPlan: params.planTitle,
+      status: 'payment_pending',
+      turns: [customerTurn, botAckTurn],
+      lastMessage: 'Duplicate payment screenshot blocked (pending review)',
+    });
+    return { status: 'blocked_duplicate', customerTurn, botAckTurn, lead };
+  }
+
+  // 2. Inspect screenshot with AI Vision (reads UTR, Date & Time, Amount automatically!)
+  const captionUtr = extractUtrNumber(params.customerNote || '', digits);
+  const aiMeta = behaviorRules.autoReadScreenshotUtr
+    ? await inspectPaymentScreenshotWithAI({
+        screenshotUrl: params.screenshotUrl,
+        imageBuffer: params.imageBuffer,
+        imageMimeType: params.imageMimeType,
+      })
+    : { utrNumber: '', aiDetectedAmount: '', aiPaymentDateTime: '', aiPaymentApp: '' };
+
+  const detectedUtr = captionUtr || aiMeta.utrNumber;
+
+  // 3. If UTR is ALREADY visible in screenshot/caption (or UTR check disabled), submit immediately without asking again!
+  if (!behaviorRules.requireUtrWithScreenshot || detectedUtr) {
+    delete awaitingUtrByLead[params.leadId];
+    persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+
+    const autoAck = detectedUtr
+      ? `Screenshot mil gaya bhai! Maine aapka UTR (${detectedUtr}) khud note kar liya hai${
+          aiMeta.aiPaymentDateTime ? ` (Time: ${aiMeta.aiPaymentDateTime})` : ''
+        } — alag se bhejne ki zaroorat nahi. Maine verification ke liye bhej diya hai, approve hote hi aapko yahin seedha application mil jayega.`
+      : undefined;
+
+    const created = createPaymentApprovalRequest({
+      ...params,
+      utrNumber: detectedUtr || '',
+      aiDetectedAmount: aiMeta.aiDetectedAmount,
+      aiPaymentDateTime: aiMeta.aiPaymentDateTime,
+      aiPaymentApp: aiMeta.aiPaymentApp,
+      ackOverrideText: autoAck,
+    });
+    return { status: 'submitted', ...created };
+  }
+
+  // 4. UTR not visible in screenshot -> Save draft (preserving AI Date/Time & Amount) & ask for 12-digit UTR
+  const cfg = params.config ?? activeConfig;
+  const planTitle =
+    params.planTitle ||
+    getLeadById(params.leadId)?.interestedPlan ||
+    cfg.plans.find((p) => p.highlighted)?.title ||
+    cfg.plans[0]?.title ||
+    'Predictor Plan';
+
+  awaitingUtrByLead[params.leadId] = {
+    leadId: params.leadId,
+    telegramChatId: params.telegramChatId,
+    customerName: params.customerName,
+    customerHandle: params.customerHandle,
+    channel: params.channel,
+    planTitle,
+    screenshotUrl: params.screenshotUrl,
+    telegramFileId: params.telegramFileId,
+    aiDetectedAmount: aiMeta.aiDetectedAmount,
+    aiPaymentDateTime: aiMeta.aiPaymentDateTime,
+    aiPaymentApp: aiMeta.aiPaymentApp,
+    customerNote: params.customerNote,
+    createdAt: now,
+  };
+  persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+
+  const customerTurn: ChatTurn = {
+    id: `cust_ss_${Date.now()}`,
+    role: 'customer',
+    text: params.customerNote || 'Payment kar diya bhai, ye raha screenshot.',
+    timestamp: now,
+    imageUrl: params.screenshotUrl,
+    imageCaption: 'Payment Screenshot (Awaiting UTR)',
+    attachmentType: 'payment_screenshot',
+  };
+
+  const botAckTurn: ChatTurn = {
+    id: `bot_askutr_${Date.now() + 1}`,
+    role: 'bot',
+    text: `Screenshot mil gaya bhai! Is screenshot me UTR number saaf nahi dikh raha, to ek kaam karo — payment receipt me ${digits} digit ka UTR number hota hai (kisi app me "UTR", kisi me "Reference ID", kisi me "Transaction ID" ya "UPI Ref No." likha rehta hai). Wo ${digits} digit ka number dhoond kar yahin bhej do, phir main screenshot aur UTR dono ek saath check karke turant approve kar dunga.`,
+    timestamp: new Date(Date.now() + 150).toISOString(),
+  };
+
+  const lead = appendTurnsToLead({
+    id: params.leadId,
+    customerName: params.customerName,
+    customerHandle: params.customerHandle,
+    channel: params.channel,
+    telegramChatId: params.telegramChatId,
+    interestedPlan: planTitle,
+    status: 'ready_to_buy',
+    turns: [customerTurn, botAckTurn],
+    lastMessage: `Screenshot bheja — ${digits}-digit UTR manga gaya`,
+  });
+
+  return { status: 'awaiting_utr', customerTurn, botAckTurn, lead };
+}
+
+export async function tryCompleteAwaitingUtr(params: {
+  leadId: string;
+  messageText: string;
+  config?: BotConfigPayload;
+}): Promise<{
+  handled: boolean;
+  status?: 'submitted' | 'need_valid_utr' | 'blocked_duplicate';
+  request?: PaymentApprovalRequest;
+  telegramFileId?: string;
+  customerTurn?: ChatTurn;
+  botTurn?: ChatTurn;
+  lead?: CustomerLead;
+}> {
+  const draft = awaitingUtrByLead[params.leadId];
+  if (!draft) return { handled: false };
+
+  const digits = behaviorRules.utrDigitsRequired;
+  const now = new Date().toISOString();
+
+  if (behaviorRules.singlePendingRequestOnly && hasPendingPaymentRequest(params.leadId)) {
+    delete awaitingUtrByLead[params.leadId];
+    persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+    const customerTurn: ChatTurn = {
+      id: `cust_u_${Date.now()}`,
+      role: 'customer',
+      text: params.messageText,
+      timestamp: now,
+    };
+    const botTurn: ChatTurn = {
+      id: `bot_b_${Date.now() + 1}`,
+      role: 'bot',
+      text: 'Bhai aapki pehli payment request abhi pending hai — approve ya reject hone tak thoda wait karo, nayi request abhi nahi dal sakti.',
+      timestamp: new Date(Date.now() + 120).toISOString(),
+    };
+    return { handled: true, status: 'blocked_duplicate', customerTurn, botTurn };
+  }
+
+  const utr = extractUtrNumber(params.messageText, digits);
+  if (utr) {
+    delete awaitingUtrByLead[params.leadId];
+    persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+
+    const created = createPaymentApprovalRequest({
+      leadId: draft.leadId,
+      telegramChatId: draft.telegramChatId,
+      customerName: draft.customerName,
+      customerHandle: draft.customerHandle,
+      channel: draft.channel,
+      planTitle: draft.planTitle,
+      screenshotUrl: draft.screenshotUrl,
+      utrNumber: utr,
+      aiDetectedAmount: draft.aiDetectedAmount,
+      aiPaymentDateTime: draft.aiPaymentDateTime,
+      aiPaymentApp: draft.aiPaymentApp,
+      customerNote: draft.customerNote || `UTR: ${utr}`,
+      skipScreenshotTurn: true,
+      config: params.config,
+    });
+
+    return {
+      handled: true,
+      status: 'submitted',
+      request: created.request,
+      telegramFileId: draft.telegramFileId,
+      customerTurn: created.customerTurn,
+      botTurn: created.botAckTurn,
+      lead: created.lead,
+    };
+  }
+
+  // If customer sent a wrong-length numeric code or asked where to find UTR
+  const looksLikeUtrAttempt =
+    /\b\d{6,18}\b/.test(params.messageText) ||
+    /utr|ref|reference|transaction|id|digit|code|kahan|kidhar|nahi mil|nhi mil|kya hota/i.test(
+      params.messageText,
+    );
+
+  if (looksLikeUtrAttempt) {
+    const customerTurn: ChatTurn = {
+      id: `cust_u_${Date.now()}`,
+      role: 'customer',
+      text: params.messageText,
+      timestamp: now,
+    };
+    const botTurn: ChatTurn = {
+      id: `bot_u_${Date.now() + 1}`,
+      role: 'bot',
+      text: `Bhai sahi ${digits} digit ka number nahi mila isme. Payment app (PhonePe / GPay / Paytm) me jaake us payment ki receipt kholo — wahan "UTR", "UPI Ref No.", "Reference ID", ya "Transaction ID" ke samne poora ${digits} digit ka number likha hoga (jaise 412345678901). Bas wahi ${digits} digit copy karke yahin bhej do.`,
+      timestamp: new Date(Date.now() + 120).toISOString(),
+    };
+    const lead = appendTurnsToLead({
+      id: draft.leadId,
+      customerName: draft.customerName,
+      customerHandle: draft.customerHandle,
+      channel: draft.channel,
+      interestedPlan: draft.planTitle,
+      status: 'ready_to_buy',
+      turns: [customerTurn, botTurn],
+      lastMessage: params.messageText,
+    });
+    return { handled: true, status: 'need_valid_utr', customerTurn, botTurn, lead };
+  }
+
+  return { handled: false };
+}
+
+export async function reviewPaymentRequest(
+  requestId: string,
+  decision: 'approved' | 'rejected',
+): Promise<{
+  request: PaymentApprovalRequest;
+  deliveryTurn: ChatTurn;
+  lead: CustomerLead | null;
+}> {
+  const req = paymentRequests.find((r) => r.id === requestId);
+  if (!req) {
+    throw new Error('Payment request not found.');
+  }
+  if (req.status !== 'pending') {
+    throw new Error(`Request is already ${req.status}.`);
+  }
+
+  const now = new Date().toISOString();
+  req.status = decision;
+  req.reviewedAt = now;
+  persistJson(PAYMENTS_FILE, paymentRequests);
+
+  const cfg = activeConfig;
+  let deliveryText = '';
+  if (decision === 'approved') {
+    const linkPart = cfg.profile.appDownloadUrl
+      ? `\n\nApp Link: ${cfg.profile.appDownloadUrl}`
+      : '';
+    const utrPart = req.utrNumber ? `\nUTR Verified: ${req.utrNumber}` : '';
+    deliveryText = `${cfg.profile.appDeliveryMessage}${linkPart}\nPlan: ${req.planTitle}${utrPart}`;
+  } else {
+    deliveryText =
+      'Bhai abhi payment verify nahi ho payi ya screenshot/UTR match nahi hua. Kripya sahi payment screenshot aur 12-digit UTR dobara check karke bhejein.';
+  }
+
+  const deliveryTurn: ChatTurn = {
+    id: `bot_${decision}_${Date.now()}`,
+    role: 'bot',
+    text: deliveryText,
+    timestamp: now,
+    attachmentType: decision === 'approved' ? 'app_delivery' : undefined,
+  };
+
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const chatId =
+    typeof req.telegramChatId === 'number'
+      ? req.telegramChatId
+      : req.leadId.startsWith('tg_')
+        ? Number(req.leadId.slice(3)) || null
+        : null;
+
+  if (token && chatId) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: deliveryText,
+    }).catch((err) => {
+      console.warn(
+        'Telegram delivery message failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }
+
+  const lead = getLeadById(req.leadId);
+  if (lead) {
+    if (decision === 'approved') {
+      lead.status = 'approved';
+      lead.approvedAt = now;
+      lead.scannerSentAt = null;
+      lead.lastMessage = `Approved · App delivered (${req.planTitle})`;
+    } else {
+      lead.status = 'ready_to_buy';
+      lead.lastMessage = 'Payment rejected — requested recheck';
+    }
+    lead.updatedAt = now;
+    lead.transcript = [...lead.transcript, deliveryTurn].slice(-30);
+    persistJson(LEADS_FILE, activeLeads);
+  }
+
+  return { request: req, deliveryTurn, lead: lead ?? null };
+}
+
+export async function sendDirectOwnerReplyToLead(
+  leadId: string,
+  text: string,
+): Promise<{ lead: CustomerLead; deliveredToTelegram: boolean }> {
+  const lead = getLeadById(leadId);
+  if (!lead) throw new Error('Customer lead not found.');
+  const cleanText = text.trim().slice(0, 1500);
+  if (!cleanText) throw new Error('Message text is required.');
+
+  const chatId =
+    typeof lead.telegramChatId === 'number'
+      ? lead.telegramChatId
+      : lead.id.startsWith('tg_')
+        ? Number(lead.id.slice(3)) || null
+        : null;
+
+  let deliveredToTelegram = false;
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (token && chatId) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: cleanText,
+    });
+    deliveredToTelegram = true;
+  }
+
+  const now = new Date().toISOString();
+  const ownerTurn: ChatTurn = {
+    id: `owner_${Date.now()}`,
+    role: 'bot',
+    text: cleanText,
+    timestamp: now,
+  };
+  lead.transcript = [...lead.transcript, ownerTurn].slice(-30);
+  lead.lastMessage = `Owner: ${cleanText.slice(0, 120)}`;
+  lead.updatedAt = now;
+  persistJson(LEADS_FILE, activeLeads);
+
+  return { lead, deliveredToTelegram };
+}
+
+export async function runPendingQrFollowUps(forceImmediate = false): Promise<{
+  sentCount: number;
+  leadsReminded: string[];
+}> {
+  if (!behaviorRules.qrFollowUpEnabled && !forceImmediate) {
+    return { sentCount: 0, leadsReminded: [] };
+  }
+
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const delayMs = forceImmediate ? 0 : behaviorRules.qrFollowUpDelayMinutes * 60_000;
+  const nowMs = Date.now();
+  const reminded: string[] = [];
+
+  for (const lead of activeLeads) {
+    if (lead.status !== 'ready_to_buy') continue;
+    if ((lead.followUpCount ?? 0) > 0) continue;
+    if (!lead.scannerSentAt) continue;
+    if (isLeadApproved(lead.id) || hasPendingPaymentRequest(lead.id)) continue;
+    if (isLeadCurrentlyBlocked(lead.id).blocked) continue;
+
+    const sentAtMs = Date.parse(lead.scannerSentAt);
+    if (Number.isNaN(sentAtMs) || nowMs - sentAtMs < delayMs) continue;
+
+    const reminderText =
+      'Bhai aapne thodi der pehle QR scanner liya tha par abhi tak payment screenshot nahi aaya — payment karne me koi dikkat aa rahi hai ya koi doubt reh gaya hai? Khul kar batao bhai, main help kar dunga.';
+
+    const chatId =
+      typeof lead.telegramChatId === 'number'
+        ? lead.telegramChatId
+        : lead.id.startsWith('tg_')
+          ? Number(lead.id.slice(3)) || null
+          : null;
+
+    if (lead.channel === 'telegram') {
+      if (!token || !chatId) continue;
+      try {
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: reminderText,
+        });
+      } catch (err) {
+        console.warn('QR follow-up send failed:', err instanceof Error ? err.message : String(err));
+        continue;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    lead.followUpCount = (lead.followUpCount ?? 0) + 1;
+    lead.updatedAt = nowIso;
+    lead.lastMessage = 'Auto QR Payment Reminder Sent';
+    lead.transcript = [
+      ...lead.transcript,
+      {
+        id: `followup_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: 'bot' as const,
+        text: reminderText,
+        timestamp: nowIso,
+      },
+    ].slice(-30);
+    reminded.push(lead.customerName);
+  }
+
+  if (reminded.length > 0) {
+    persistJson(LEADS_FILE, activeLeads);
+  }
+  return { sentCount: reminded.length, leadsReminded: reminded };
+}
+
+export async function sendTelegramBroadcast(params: {
+  audience: BroadcastAudience;
+  text: string;
+  linkUrl?: string;
+  linkLabel?: string;
+  imageDataUrl?: string;
+  testOnly?: boolean;
+}): Promise<BroadcastLog> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    throw new Error('TELEGRAM_BOT_TOKEN configured nahi hai. Pehle Bot Token connect karein.');
+  }
+
+  const cleanText = params.text.trim().slice(0, 2000);
+  const cleanLink = (params.linkUrl ?? '').trim().slice(0, 400);
+  const cleanLabel = (params.linkLabel ?? '').trim().slice(0, 40) || 'Open Link';
+  if (!cleanText && !params.imageDataUrl) {
+    throw new Error('Broadcast message text ya image me se kam se kam ek cheez zaroori hai.');
+  }
+
+  let validLink = '';
+  if (cleanLink) {
+    try {
+      const parsedUrl = new URL(cleanLink);
+      if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+        validLink = parsedUrl.toString();
+      } else {
+        throw new Error('Link https:// ya http:// se shuru hona chahiye.');
+      }
+    } catch {
+      throw new Error('Valid URL link daalein (jaise https://t.me/... ya https://example.com).');
+    }
+  }
+
+  let imageBuffer: Buffer | null = null;
+  let imageMime = 'image/jpeg';
+  let imageExt = 'jpg';
+  if (params.imageDataUrl) {
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(
+      params.imageDataUrl.trim(),
+    );
+    if (!match) {
+      throw new Error('Broadcast image PNG, JPG, ya WEBP honi chahiye.');
+    }
+    imageMime = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
+    imageExt = imageMime === 'image/png' ? 'png' : imageMime === 'image/webp' ? 'webp' : 'jpg';
+    imageBuffer = Buffer.from(match[2], 'base64');
+    if (imageBuffer.byteLength > 4 * 1024 * 1024) {
+      throw new Error('Broadcast image 4MB se chhoti honi chahiye.');
+    }
+  }
+
+  const targetChatIds: number[] = [];
+  if (params.testOnly) {
+    const ownerId = Number(process.env.OWNER_TELEGRAM_CHAT_ID?.trim() || '0');
+    if (!ownerId) {
+      throw new Error('Test bhejne ke liye OWNER_TELEGRAM_CHAT_ID Secrets me set hona chahiye.');
+    }
+    targetChatIds.push(ownerId);
+  } else {
+    const seen = new Set<number>();
+    for (const lead of activeLeads) {
+      if (lead.channel !== 'telegram') continue;
+      if (isLeadCurrentlyBlocked(lead.id).blocked) continue;
+      const cid =
+        typeof lead.telegramChatId === 'number'
+          ? lead.telegramChatId
+          : lead.id.startsWith('tg_')
+            ? Number(lead.id.slice(3)) || 0
+            : 0;
+      if (!cid || seen.has(cid)) continue;
+
+      const approved = isLeadApproved(lead.id);
+      if (params.audience === 'approved' && !approved) continue;
+      if (params.audience === 'unpaid' && approved) continue;
+
+      seen.add(cid);
+      targetChatIds.push(cid);
+    }
+  }
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const fullCaption = validLink && cleanText ? `${cleanText}\n\n${validLink}` : cleanText || validLink;
+  const replyMarkupObj = validLink
+    ? { inline_keyboard: [[{ text: cleanLabel, url: validLink }]] }
+    : undefined;
+
+  for (const chatId of targetChatIds) {
+    try {
+      if (imageBuffer) {
+        const form = new FormData();
+        form.append('chat_id', String(chatId));
+        if (fullCaption) form.append('caption', fullCaption.slice(0, 1000));
+        if (replyMarkupObj) form.append('reply_markup', JSON.stringify(replyMarkupObj));
+        const blob = new Blob([new Uint8Array(imageBuffer)], { type: imageMime });
+        form.append('photo', blob, `broadcast.${imageExt}`);
+        const res = await fetchWithTimeout(
+          `https://api.telegram.org/bot${token}/sendPhoto`,
+          { method: 'POST', body: form },
+          15000,
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } else {
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: fullCaption,
+          ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+        });
+      }
+      sentCount += 1;
+    } catch (err) {
+      failedCount += 1;
+      console.warn(`Broadcast failed for ${chatId}:`, err instanceof Error ? err.message : String(err));
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+
+  const entry: BroadcastLog = {
+    id: `bc_${Date.now()}`,
+    audience: params.audience,
+    text: cleanText.slice(0, 500),
+    linkUrl: validLink,
+    linkLabel: cleanLabel,
+    hasImage: Boolean(imageBuffer),
+    recipientCount: targetChatIds.length,
+    sentCount,
+    failedCount,
+    testOnly: Boolean(params.testOnly),
+    createdAt: new Date().toISOString(),
+  };
+
+  broadcastLogs = [entry, ...broadcastLogs].slice(0, 50);
+  persistJson(BROADCASTS_FILE, broadcastLogs);
+  return entry;
+}
+
+// ============================================================================
+// Never-Stuck 24/7 Live Telegram Bot Engine (Polling + Webhook Auto-Wakeup)
+// ============================================================================
+
+const telegramStatus: LiveBotStatus = {
+  tokenConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+  ownerChatConfigured: Boolean(process.env.OWNER_TELEGRAM_CHAT_ID?.trim()),
+  connected: false,
+  botUsername: null,
+  botFirstName: null,
+  lastError: null,
+  handledTelegramMessages: 0,
+  handledVoiceMessages: 0,
+  syncedAt: lastSyncedAt,
+  hasCustomScanner: Boolean(customScannerMeta),
+  scannerUrl: '/api/bot/scanner',
+  webhookEnabled: webhookMeta.enabled,
+  webhookUrl: webhookMeta.url || null,
+  lastPollAt: null,
+};
+
+let pollingStarted = false;
+let pollingAbortFlag = false;
+let lastUpdateId = 0;
+let followUpSchedulerStarted = false;
+
+function getWebhookSecretToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 32);
+}
+
+// Per-chat FIFO queue so one customer's message never blocks the polling loop or another customer
+const chatQueues = new Map<number, Promise<void>>();
+function enqueueChatTask(chatId: number, task: () => Promise<void>) {
+  const prev = chatQueues.get(chatId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(task)
+    .catch((err) => {
+      console.error(
+        `Chat ${chatId} task error:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  chatQueues.set(chatId, next);
+  next.finally(() => {
+    if (chatQueues.get(chatId) === next) {
+      chatQueues.delete(chatId);
+    }
+  });
+}
+
+export function getLiveBotStatus(): LiveBotStatus {
+  return {
+    ...telegramStatus,
+    tokenConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+    ownerChatConfigured: Boolean(process.env.OWNER_TELEGRAM_CHAT_ID?.trim()),
+    syncedAt: lastSyncedAt,
+    hasCustomScanner: Boolean(customScannerMeta),
+    scannerUrl: '/api/bot/scanner',
+    webhookEnabled: webhookMeta.enabled,
+    webhookUrl: webhookMeta.url || null,
+  };
+}
+
+async function callTelegramApi(
+  token: string,
+  method: string,
+  body?: Record<string, unknown>,
+  timeoutMs = 15000,
+): Promise<Record<string, unknown>> {
+  const url = `https://api.telegram.org/bot${token}/${method}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    },
+    timeoutMs,
+  );
+  const data = (await res.json()) as Record<string, unknown>;
+  if (!res.ok || data.ok !== true) {
+    throw new Error(String(data.description ?? `Telegram API error (${res.status})`));
+  }
+  return data;
+}
+
+let detectedPublicBaseUrl = '';
+
+export function setDetectedPublicBaseUrl(rawUrl: string) {
+  const clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(clean)) return;
+  if (/localhost|127\.0\.0\.1|ais-dev-/i.test(clean)) return;
+  detectedPublicBaseUrl = clean;
+}
+
+export function getPublicBaseUrl(): string {
+  if (webhookMeta.url) {
+    const stripped = webhookMeta.url.replace(/\/api\/telegram\/webhook\/?$/, '').replace(/\/+$/, '');
+    if (/^https:\/\//.test(stripped)) return stripped;
+  }
+  const envPublic = (process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//.test(envPublic)) return envPublic;
+
+  const railway = (process.env.RAILWAY_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '');
+  if (railway) return `https://${railway.replace(/^https?:\/\//, '')}`;
+
+  if (detectedPublicBaseUrl) return detectedPublicBaseUrl;
+
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (/^https:\/\//.test(appUrl)) return appUrl;
+
+  return '';
+}
+
+export function buildPayNowInfoForChat(params: {
+  selectedPlan?: string;
+  userText?: string;
+  replyText?: string;
+  leadInterestedPlan?: string;
+  config?: BotConfigPayload;
+}): {
+  label: string;
+  url: string;
+  upiUri: string;
+  amount?: number;
+  planTitle?: string;
+} | null {
+  const cfg = params.config ?? activeConfig;
+  const upiId = (cfg.profile.upiId || '').trim();
+  if (!upiId) return null;
+
+  const resolved = resolvePlanForPayment({
+    selectedPlan: params.selectedPlan,
+    userText: params.userText,
+    replyText: params.replyText,
+    leadInterestedPlan: params.leadInterestedPlan,
+    config: cfg,
+  });
+
+  const merchantName = (cfg.profile.productName || cfg.profile.botName || 'Predictor').trim().slice(0, 60);
+  const note = resolved.planTitle
+    ? `${merchantName} - ${resolved.planTitle}`.slice(0, 80)
+    : merchantName;
+
+  const upiQuery = new URLSearchParams({
+    pa: upiId,
+    pn: merchantName,
+    cu: 'INR',
+    tn: note,
+  });
+  if (resolved.amountInr && resolved.amountInr > 0) {
+    upiQuery.set('am', String(resolved.amountInr));
+  }
+  const upiUri = `upi://pay?${upiQuery.toString()}`;
+
+  const redirectQuery = new URLSearchParams({
+    pa: upiId,
+    pn: merchantName,
+    tn: note,
+  });
+  if (resolved.amountInr && resolved.amountInr > 0) {
+    redirectQuery.set('am', String(resolved.amountInr));
+  }
+
+  const base = getPublicBaseUrl();
+  const redirectUrl = base ? `${base}/pay/upi?${redirectQuery.toString()}` : upiUri;
+
+  return {
+    label: resolved.amountInr ? `Pay Now (₹${resolved.amountInr})` : 'Pay Now (UPI)',
+    url: redirectUrl,
+    upiUri,
+    amount: resolved.amountInr ?? undefined,
+    planTitle: resolved.planTitle || undefined,
+  };
+}
+
+async function sendTelegramScannerPhoto(
+  token: string,
+  chatId: number,
+  caption: string,
+  payButton?: { label: string; url: string } | null,
+) {
+  const replyMarkupObj =
+    payButton && /^https?:\/\//i.test(payButton.url)
+      ? { inline_keyboard: [[{ text: payButton.label, url: payButton.url }]] }
+      : undefined;
+
+  const scanner = getScannerImageResponse();
+  if (scanner.mimeType === 'image/svg+xml') {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `${caption}\n\nUPI ID: ${activeConfig.profile.upiId}`,
+      ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+    });
+    return;
+  }
+
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('caption', caption.slice(0, 1000));
+  if (replyMarkupObj) {
+    form.append('reply_markup', JSON.stringify(replyMarkupObj));
+  }
+  const ext = scanner.mimeType === 'image/png' ? 'png' : 'jpg';
+  const blob = new Blob([new Uint8Array(scanner.buffer)], { type: scanner.mimeType });
+  form.append('photo', blob, `scanner.${ext}`);
+
+  const res = await fetchWithTimeout(
+    `https://api.telegram.org/bot${token}/sendPhoto`,
+    { method: 'POST', body: form },
+    15000,
+  );
+  if (!res.ok) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `${caption}\n\nUPI ID: ${activeConfig.profile.upiId}`,
+      ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+    });
+  }
+}
+
+async function downloadTelegramFileBuffer(
+  token: string,
+  fileId: string,
+): Promise<{ buffer: Buffer; filePath: string } | null> {
+  try {
+    const fileInfo = await callTelegramApi(token, 'getFile', { file_id: fileId }, 15000);
+    const filePath = String((fileInfo.result as Record<string, unknown>)?.file_path ?? '');
+    if (!filePath) return null;
+    const dl = await fetchWithTimeout(
+      `https://api.telegram.org/file/bot${token}/${filePath}`,
+      { method: 'GET' },
+      15000,
+    );
+    if (!dl.ok) return null;
+    const arrayBuf = await dl.arrayBuffer();
+    return { buffer: Buffer.from(arrayBuf), filePath };
+  } catch (err) {
+    console.warn('Telegram file download failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+async function processTelegramUpdate(token: string, update: Record<string, unknown>) {
+  const ownerChatIdRaw = process.env.OWNER_TELEGRAM_CHAT_ID?.trim();
+  const ownerChatId = ownerChatIdRaw ? Number(ownerChatIdRaw) : null;
+
+  // 1. Owner Approve / Reject Callback
+  const callbackQuery = update.callback_query as Record<string, unknown> | undefined;
+  if (callbackQuery) {
+    const callbackId = String(callbackQuery.id ?? '');
+    const msg = (callbackQuery.message ?? {}) as Record<string, unknown>;
+    const chat = (msg.chat ?? {}) as Record<string, unknown>;
+    const data = String(callbackQuery.data ?? '');
+
+    await callTelegramApi(token, 'answerCallbackQuery', { callback_query_id: callbackId }).catch(
+      () => {},
+    );
+
+    if (
+      ownerChatId &&
+      Number(chat.id) === ownerChatId &&
+      (data.startsWith('approve:') || data.startsWith('reject:'))
+    ) {
+      const [action, reqId] = data.split(':');
+      const decision = action === 'approve' ? 'approved' : 'rejected';
+      try {
+        const reviewed = await reviewPaymentRequest(reqId, decision);
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: ownerChatId,
+          text:
+            decision === 'approved'
+              ? `Approved! ${reviewed.request.customerName} ko app link direct bhej diya gaya hai.`
+              : `Rejected. ${reviewed.request.customerName} ko dobara sahi screenshot bhejne ko bol diya hai.`,
+        });
+      } catch (err) {
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: ownerChatId,
+          text: `Note: ${err instanceof Error ? err.message : 'Already processed'}`,
+        });
+      }
+    }
+    return;
+  }
+
+  const message = update.message as Record<string, unknown> | undefined;
+  if (!message) return;
+
+  const from = (message.from ?? {}) as Record<string, unknown>;
+  const chat = (message.chat ?? {}) as Record<string, unknown>;
+  const chatId = typeof chat.id === 'number' ? chat.id : null;
+  if (!chatId) return;
+
+  const customerName =
+    [from.first_name, from.last_name].filter(Boolean).join(' ') || 'Telegram Customer';
+  const customerHandle = from.username ? `@${String(from.username)}` : `ID:${String(from.id ?? '')}`;
+  const leadId = `tg_${chatId}`;
+
+  // Check if user is currently blocked / temporarily rate-limited
+  const blockState = isLeadCurrentlyBlocked(leadId);
+  if (blockState.blocked) {
+    if (!blockState.permanent) {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Bhai aapki chat par abhi temporary limit lagi hui hai. Thodi der baad sirf genuine predictor ya payment ke liye message karna.',
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  async function notifyOwnerTelegramApproval(req: PaymentApprovalRequest, fileId?: string) {
+    if (!ownerChatId) return;
+    const datePart = req.aiPaymentDateTime ? `\nScreenshot Time: ${req.aiPaymentDateTime}` : '';
+    const amountPart = req.aiDetectedAmount
+      ? ` (Detected: ${req.aiDetectedAmount})`
+      : req.amountInr
+        ? ` (${formatInr(req.amountInr)})`
+        : '';
+    const captionText = `New Payment Approval Request\nCustomer: ${req.customerName} (${req.customerHandle})\nPlan: ${req.planTitle}${amountPart}\nUTR / Ref ID: ${
+      req.utrNumber || 'Not Provided'
+    }${datePart}\nNote: ${req.customerNote}`;
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          { text: 'Approve & Send App', callback_data: `approve:${req.id}` },
+          { text: 'Reject Payment', callback_data: `reject:${req.id}` },
+        ],
+      ],
+    };
+    if (fileId) {
+      await callTelegramApi(token, 'sendPhoto', {
+        chat_id: ownerChatId,
+        photo: fileId,
+        caption: captionText.slice(0, 1000),
+        reply_markup: replyMarkup,
+      }).catch((err) => {
+        console.error('Owner Telegram notify failed:', err instanceof Error ? err.message : String(err));
+      });
+    } else {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: ownerChatId,
+        text: captionText,
+        reply_markup: replyMarkup,
+      }).catch((err) => {
+        console.error('Owner Telegram notify failed:', err instanceof Error ? err.message : String(err));
+      });
+    }
+  }
+
+  // 2. Customer Sent a Payment Screenshot Photo (AI Auto-UTR OCR + Date/Time + 1-Pending Lock)
+  const photos = Array.isArray(message.photo) ? (message.photo as Array<Record<string, unknown>>) : [];
+  if (photos.length > 0) {
+    await callTelegramApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(
+      () => {},
+    );
+    const largest = photos[photos.length - 1];
+    const fileId = String(largest.file_id ?? '');
+    const caption = typeof message.caption === 'string' ? message.caption.trim() : '';
+    const downloaded = fileId ? await downloadTelegramFileBuffer(token, fileId) : null;
+    const imgExt = downloaded?.filePath.endsWith('.png')
+      ? 'png'
+      : downloaded?.filePath.endsWith('.webp')
+        ? 'webp'
+        : 'jpg';
+    const imgMime =
+      imgExt === 'png' ? 'image/png' : imgExt === 'webp' ? 'image/webp' : 'image/jpeg';
+    const savedUrl = downloaded ? saveScreenshotBuffer(downloaded.buffer, imgExt) : '/api/bot/scanner';
+
+    const existingLead = getLeadById(leadId);
+    const submission = await handleCustomerScreenshotSubmission({
+      leadId,
+      telegramChatId: chatId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      planTitle: existingLead?.interestedPlan || '',
+      screenshotUrl: savedUrl,
+      imageBuffer: downloaded?.buffer,
+      imageMimeType: imgMime,
+      telegramFileId: fileId || undefined,
+      customerNote: caption || 'Payment screenshot sent on Telegram',
+    });
+
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: submission.botAckTurn.text,
+    });
+
+    if (submission.status === 'submitted' && submission.request) {
+      await notifyOwnerTelegramApproval(submission.request, fileId || undefined);
+    }
+
+    telegramStatus.handledTelegramMessages += 1;
+    return;
+  }
+
+  // 3. Customer Sent a Voice Message or Audio Clip!
+  const voice = (message.voice ?? message.audio) as Record<string, unknown> | undefined;
+  if (voice && typeof voice.file_id === 'string') {
+    await callTelegramApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(
+      () => {},
+    );
+
+    const downloaded = await downloadTelegramFileBuffer(token, voice.file_id);
+    let transcript = '';
+    if (downloaded && downloaded.buffer.byteLength <= 10 * 1024 * 1024) {
+      const mimeType =
+        typeof voice.mime_type === 'string' && voice.mime_type
+          ? voice.mime_type
+          : downloaded.filePath.endsWith('.mp3')
+            ? 'audio/mp3'
+            : 'audio/ogg';
+      try {
+        transcript = await transcribeAudioBase64(downloaded.buffer.toString('base64'), mimeType);
+      } catch (err) {
+        console.warn('Voice transcription failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    const effectiveText =
+      transcript ||
+      'Bhai maine ek voice message bheja hai, mujhe predictor ke baare me jaankari chahiye.';
+
+    const existingLead = getLeadById(leadId);
+    const history = existingLead?.transcript.map((t) => ({ role: t.role, text: t.text })) ?? [];
+    const result = await generateHumanBotReply({
+      message: effectiveText,
+      history,
+      isVoiceInput: true,
+      leadId,
+    });
+
+    const payBtn = result.sendScanner
+      ? buildPayNowInfoForChat({
+          selectedPlan: result.selectedPlan,
+          userText: effectiveText,
+          replyText: result.reply,
+          leadInterestedPlan: existingLead?.interestedPlan,
+          config: activeConfig,
+        })
+      : null;
+
+    const now = new Date().toISOString();
+    const turns: ChatTurn[] = [
+      {
+        id: `tg_v_${Date.now()}`,
+        role: 'customer',
+        text: transcript ? `[Voice Note] ${transcript}` : '[Voice Note]',
+        timestamp: now,
+        attachmentType: 'voice_note',
+        voiceTranscript: transcript || undefined,
+      },
+      {
+        id: `tg_b_${Date.now() + 1}`,
+        role: 'bot',
+        text: result.reply,
+        timestamp: new Date(Date.now() + 100).toISOString(),
+        imageUrl: result.sendScanner ? '/api/bot/scanner' : undefined,
+        imageCaption: result.sendScanner ? `UPI: ${activeConfig.profile.upiId}` : undefined,
+        attachmentType: result.sendScanner ? 'scanner' : undefined,
+        paymentButton: payBtn ?? undefined,
+      },
+    ];
+
+    if (result.sendScanner) {
+      await sendTelegramScannerPhoto(token, chatId, result.reply, payBtn);
+    } else {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: result.reply,
+      });
+    }
+
+    telegramStatus.handledTelegramMessages += 1;
+    telegramStatus.handledVoiceMessages += 1;
+    appendTurnsToLead({
+      id: leadId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      telegramChatId: chatId,
+      interestedPlan: payBtn?.planTitle || result.selectedPlan,
+      status: result.detectedIntent,
+      turns,
+      lastMessage: transcript ? `[Voice] ${transcript}` : '[Voice Note]',
+      scannerSent: result.sendScanner,
+    });
+    return;
+  }
+
+  // 4. Customer Sent Text (or caption on media)
+  const userText =
+    (typeof message.text === 'string' ? message.text.trim() : '') ||
+    (typeof message.caption === 'string' ? message.caption.trim() : '');
+
+  if (!userText) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: 'Haan bhai, likh kar ya voice message me batao kya help chahiye?',
+    }).catch(() => {});
+    return;
+  }
+
+  await callTelegramApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(
+    () => {},
+  );
+
+  // 4a. If customer previously uploaded screenshot without readable UTR and is sending UTR now:
+  const utrCompletion = await tryCompleteAwaitingUtr({
+    leadId,
+    messageText: userText,
+  });
+  if (utrCompletion.handled && utrCompletion.botTurn) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: utrCompletion.botTurn.text,
+    });
+    if (utrCompletion.status === 'submitted' && utrCompletion.request) {
+      await notifyOwnerTelegramApproval(utrCompletion.request, utrCompletion.telegramFileId);
+    }
+    telegramStatus.handledTelegramMessages += 1;
+    return;
+  }
+
+  const existingLead = getLeadById(leadId);
+  const history = existingLead?.transcript.map((t) => ({ role: t.role, text: t.text })) ?? [];
+
+  const result = await generateHumanBotReply({
+    message: userText,
+    history,
+    leadId,
+  });
+
+  const payBtn = result.sendScanner
+    ? buildPayNowInfoForChat({
+        selectedPlan: result.selectedPlan,
+        userText,
+        replyText: result.reply,
+        leadInterestedPlan: existingLead?.interestedPlan,
+        config: activeConfig,
+      })
+    : null;
+
+  const now = new Date().toISOString();
+  const turns: ChatTurn[] = [
+    {
+      id: `tg_u_${Date.now()}`,
+      role: 'customer',
+      text: userText,
+      timestamp: now,
+    },
+    {
+      id: `tg_b_${Date.now() + 1}`,
+      role: 'bot',
+      text: result.reply,
+      timestamp: new Date(Date.now() + 100).toISOString(),
+      imageUrl: result.sendScanner ? '/api/bot/scanner' : undefined,
+      imageCaption: result.sendScanner ? `UPI: ${activeConfig.profile.upiId}` : undefined,
+      attachmentType: result.sendScanner ? 'scanner' : undefined,
+      paymentButton: payBtn ?? undefined,
+    },
+  ];
+
+  if (result.sendScanner) {
+    await sendTelegramScannerPhoto(token, chatId, result.reply, payBtn);
+  } else {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: result.reply,
+    });
+  }
+
+  telegramStatus.handledTelegramMessages += 1;
+  appendTurnsToLead({
+    id: leadId,
+    customerName,
+    customerHandle,
+    channel: 'telegram',
+    telegramChatId: chatId,
+    interestedPlan: payBtn?.planTitle || result.selectedPlan,
+    status: result.detectedIntent,
+    turns,
+    lastMessage: userText,
+    scannerSent: result.sendScanner,
+  });
+}
+
+export async function handleTelegramWebhookUpdate(
+  update: Record<string, unknown>,
+  secretHeader: string,
+): Promise<{ accepted: boolean; reason?: string }> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) return { accepted: false, reason: 'Token not configured' };
+
+  const expected = getWebhookSecretToken(token);
+  if (secretHeader && secretHeader !== expected) {
+    return { accepted: false, reason: 'Invalid webhook secret' };
+  }
+
+  const msg = (update.message ?? (update.callback_query as Record<string, unknown> | undefined)?.message) as
+    | Record<string, unknown>
+    | undefined;
+  const chatObj = (msg?.chat ?? {}) as Record<string, unknown>;
+  const chatId = typeof chatObj.id === 'number' ? chatObj.id : 0;
+
+  telegramStatus.connected = true;
+  telegramStatus.lastPollAt = new Date().toISOString();
+
+  enqueueChatTask(chatId, async () => {
+    try {
+      await processTelegramUpdate(token, update);
+    } catch (err) {
+      console.error('Webhook update handler error:', err instanceof Error ? err.message : String(err));
+      if (chatId && update.message) {
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: 'Haan bhai, network thoda slow ho gaya tha — batao kya pooch rahe the, main yahin hoon.',
+        }).catch(() => {});
+      }
+    }
+  });
+
+  return { accepted: true };
+}
+
+export async function enableTelegramWebhook(publicBaseUrl: string): Promise<LiveBotStatus> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) throw new Error('TELEGRAM_BOT_TOKEN missing.');
+
+  const cleanBase = publicBaseUrl.trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(cleanBase)) {
+    throw new Error('Webhook ke liye HTTPS public app URL zaroori hai (Publish karne ke baad use karein).');
+  }
+  if (/ais-dev-/i.test(cleanBase)) {
+    throw new Error(
+      'Preview URL (ais-dev) private hoti hai — pehle app ko Publish karein, phir Published URL par 1-click Enable Webhook dabayein!',
+    );
+  }
+
+  const webhookUrl = `${cleanBase}/api/telegram/webhook`;
+  const secretToken = getWebhookSecretToken(token);
+
+  await callTelegramApi(token, 'setWebhook', {
+    url: webhookUrl,
+    secret_token: secretToken,
+    allowed_updates: ['message', 'callback_query'],
+    drop_pending_updates: false,
+  });
+
+  const meResp = await callTelegramApi(token, 'getMe', {}, 15000);
+  const me = (meResp.result ?? {}) as Record<string, unknown>;
+
+  pollingAbortFlag = true;
+  pollingStarted = false;
+  webhookMeta = { enabled: true, url: webhookUrl };
+  persistJson(WEBHOOK_META_FILE, webhookMeta);
+
+  telegramStatus.connected = true;
+  telegramStatus.botUsername = me.username ? `@${String(me.username)}` : telegramStatus.botUsername;
+  telegramStatus.botFirstName = me.first_name ? String(me.first_name) : telegramStatus.botFirstName;
+  telegramStatus.webhookEnabled = true;
+  telegramStatus.webhookUrl = webhookUrl;
+  telegramStatus.lastError = null;
+  return getLiveBotStatus();
+}
+
+export async function disableTelegramWebhook(): Promise<LiveBotStatus> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (token) {
+    await callTelegramApi(token, 'deleteWebhook', { drop_pending_updates: false }).catch(() => {});
+  }
+  webhookMeta = { enabled: false, url: '' };
+  persistJson(WEBHOOK_META_FILE, webhookMeta);
+  telegramStatus.webhookEnabled = false;
+  telegramStatus.webhookUrl = null;
+  startTelegramBotIfConfigured();
+  return getLiveBotStatus();
+}
+
+export function startTelegramBotIfConfigured() {
+  if (!followUpSchedulerStarted) {
+    followUpSchedulerStarted = true;
+    setInterval(() => {
+      void runPendingQrFollowUps(false).catch(() => {});
+    }, 60_000);
+  }
+
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    telegramStatus.tokenConfigured = false;
+    telegramStatus.connected = false;
+    return;
+  }
+
+  telegramStatus.tokenConfigured = true;
+
+  // If 24/7 Webhook mode is enabled on a published URL, verify bot identity without polling conflict
+  if (webhookMeta.enabled && webhookMeta.url) {
+    telegramStatus.webhookEnabled = true;
+    telegramStatus.webhookUrl = webhookMeta.url;
+    void callTelegramApi(token, 'getMe', {}, 15000)
+      .then((meResp) => {
+        const me = (meResp.result ?? {}) as Record<string, unknown>;
+        telegramStatus.connected = true;
+        telegramStatus.botUsername = me.username ? `@${String(me.username)}` : null;
+        telegramStatus.botFirstName = me.first_name ? String(me.first_name) : null;
+        telegramStatus.lastError = null;
+        console.log(`Telegram Bot Webhook Mode Active: ${webhookMeta.url}`);
+      })
+      .catch((err) => {
+        telegramStatus.lastError = err instanceof Error ? err.message : 'Webhook verify error';
+      });
+    return;
+  }
+
+  if (pollingStarted) return;
+  pollingStarted = true;
+  pollingAbortFlag = false;
+
+  const runLoop = async () => {
+    let backoffMs = 2000;
+    while (!pollingAbortFlag) {
+      try {
+        if (!telegramStatus.connected) {
+          const meResp = await callTelegramApi(token, 'getMe', {}, 15000);
+          const me = (meResp.result ?? {}) as Record<string, unknown>;
+          telegramStatus.connected = true;
+          telegramStatus.botUsername = me.username ? `@${String(me.username)}` : null;
+          telegramStatus.botFirstName = me.first_name ? String(me.first_name) : null;
+          telegramStatus.lastError = null;
+          await callTelegramApi(token, 'deleteWebhook', { drop_pending_updates: false }, 15000).catch(
+            () => {},
+          );
+          console.log(`Telegram Human-AI Bot connected: ${telegramStatus.botUsername ?? 'active'}`);
+        }
+
+        const res = await callTelegramApi(
+          token,
+          'getUpdates',
+          {
+            offset: lastUpdateId + 1,
+            timeout: 25,
+            allowed_updates: ['message', 'callback_query'],
+          },
+          35000,
+        );
+
+        telegramStatus.lastPollAt = new Date().toISOString();
+        const updates = Array.isArray(res.result) ? (res.result as Record<string, unknown>[]) : [];
+        backoffMs = 1500;
+
+        for (const update of updates) {
+          const uid = typeof update.update_id === 'number' ? update.update_id : 0;
+          if (uid > lastUpdateId) lastUpdateId = uid;
+
+          const msg = (update.message ?? (update.callback_query as Record<string, unknown> | undefined)?.message) as
+            | Record<string, unknown>
+            | undefined;
+          const chatObj = (msg?.chat ?? {}) as Record<string, unknown>;
+          const chatId = typeof chatObj.id === 'number' ? chatObj.id : 0;
+
+          enqueueChatTask(chatId, async () => {
+            try {
+              await processTelegramUpdate(token, update);
+            } catch (err) {
+              console.error(
+                'Update handler error:',
+                err instanceof Error ? err.message : String(err),
+              );
+              if (chatId && update.message) {
+                await callTelegramApi(token, 'sendMessage', {
+                  chat_id: chatId,
+                  text: 'Haan bhai, network thoda slow ho gaya tha — batao kya pooch rahe the, main yahin hoon.',
+                }).catch(() => {});
+              }
+            }
+          });
+        }
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : 'Transient polling error';
+        if (!/abort/i.test(errText)) {
+          telegramStatus.lastError = errText;
+          console.warn('Telegram poll cycle retry:', errText);
+        }
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 15000);
+      }
+    }
+    pollingStarted = false;
+  };
+
+  void runLoop();
+}
+

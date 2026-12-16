@@ -1,0 +1,926 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import {
+  analyzeChatVideoTraining,
+  analyzeOwnerModificationCommand,
+  analyzeOwnerVoiceTraining,
+  appendTurnsToLead,
+  buildPayNowInfoForChat,
+  clearCustomScannerImage,
+  disableTelegramWebhook,
+  enableTelegramWebhook,
+  generateHumanBotReply,
+  getActiveBotConfig,
+  getBotBehaviorRules,
+  getBroadcastLogs,
+  getLeadById,
+  getLiveBotStatus,
+  getPaymentRequests,
+  getRuntimeLeads,
+  getScannerImageResponse,
+  getTrainingLogs,
+  handleCustomerScreenshotSubmission,
+  handleTelegramWebhookUpdate,
+  hydrateLeadsFromCloud,
+  readScreenshotFile,
+  reviewPaymentRequest,
+  runAiBotTrainer,
+  runPendingQrFollowUps,
+  saveCustomScannerImage,
+  saveScreenshotDataUrl,
+  sendDirectOwnerReplyToLead,
+  sendTelegramBroadcast,
+  setActiveBotConfig,
+  setBotBehaviorRules,
+  setDetectedPublicBaseUrl,
+  setLeadBlockedState,
+  startTelegramBotIfConfigured,
+  transcribeAudioBase64,
+  tryCompleteAwaitingUtr,
+  updateRuntimeLeadStatus,
+} from './server/botEngine.ts';
+import { generateAdminPanelHtml } from './src/lib/adminHtmlGenerator.ts';
+import type {
+  BotConfigPayload,
+  BroadcastAudience,
+  ChatTurn,
+  CustomerLead,
+  DoubtCategory,
+  LeadStatus,
+  ReplyLanguage,
+  SalesTone,
+} from './src/types/bot.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const SERVER_BOOT_TIME = Date.now();
+
+const ALLOWED_LANGUAGES = new Set<ReplyLanguage>(['hinglish', 'hindi', 'english']);
+const ALLOWED_TONES = new Set<SalesTone>(['friendly', 'professional', 'direct']);
+const ALLOWED_CATEGORIES = new Set<DoubtCategory>([
+  'working',
+  'accuracy',
+  'payment',
+  'setup',
+  'trust',
+]);
+const ALLOWED_LEAD_STATUSES = new Set<LeadStatus>([
+  'new',
+  'doubt_resolved',
+  'ready_to_buy',
+  'payment_pending',
+  'approved',
+  'closed',
+]);
+
+function str(val: unknown, max: number, fallback = ''): string {
+  if (typeof val !== 'string') return fallback;
+  return val.trim().slice(0, max);
+}
+
+function safeUrl(val: unknown, max: number): string {
+  const s = str(val, max);
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.toString();
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function parseMediaDataUrl(
+  dataUrl: string,
+  allowedPrefix: 'audio/' | 'video/' | 'image/',
+  maxBytes: number,
+): { base64: string; mimeType: string } {
+  const trimmed = dataUrl.trim();
+  const match = /^data:([a-zA-Z0-9/+.-]+(?:;[a-zA-Z0-9=.-]+)*);base64,([A-Za-z0-9+/=]+)$/.exec(
+    trimmed,
+  );
+  if (!match) {
+    throw new Error('Invalid media upload format.');
+  }
+  const mimeType = match[1].split(';')[0].trim().toLowerCase();
+  if (!mimeType.startsWith(allowedPrefix)) {
+    throw new Error(`Expected ${allowedPrefix}* media file.`);
+  }
+  const base64 = match[2];
+  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  if (estimatedBytes === 0 || estimatedBytes > maxBytes) {
+    throw new Error(`File size must be under ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+  }
+  return { base64, mimeType };
+}
+
+function validateBotConfig(body: unknown): BotConfigPayload | null {
+  if (!body || typeof body !== 'object') return null;
+  const raw = body as Record<string, unknown>;
+  const p = raw.profile as Record<string, unknown> | undefined;
+  if (!p || typeof p !== 'object') return null;
+
+  const replyLanguage = ALLOWED_LANGUAGES.has(p.replyLanguage as ReplyLanguage)
+    ? (p.replyLanguage as ReplyLanguage)
+    : 'hinglish';
+  const salesTone = ALLOWED_TONES.has(p.salesTone as SalesTone)
+    ? (p.salesTone as SalesTone)
+    : 'friendly';
+
+  const rawPlans = Array.isArray(raw.plans) ? raw.plans.slice(0, 30) : [];
+  const plans = rawPlans.map((item, idx) => {
+    const obj = (item ?? {}) as Record<string, unknown>;
+    const rawFeatures = Array.isArray(obj.features) ? obj.features : [];
+    return {
+      id: str(obj.id, 80, `plan_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_'),
+      title: str(obj.title, 80, `Plan ${idx + 1}`),
+      targetAudience: str(obj.targetAudience, 100, 'All users'),
+      duration: str(obj.duration, 40, '30 Days'),
+      priceInr: Math.max(0, Math.min(10000000, Number(obj.priceInr) || 0)),
+      features: rawFeatures
+        .map((f) => str(f, 140))
+        .filter(Boolean)
+        .slice(0, 8),
+      highlighted: Boolean(obj.highlighted),
+      active: Boolean(obj.active),
+      sortOrder: Math.max(0, Math.min(1000, Math.trunc(Number(obj.sortOrder) || idx + 1))),
+    };
+  });
+
+  const rawDoubts = Array.isArray(raw.doubts) ? raw.doubts.slice(0, 80) : [];
+  const doubts = rawDoubts.map((item, idx) => {
+    const obj = (item ?? {}) as Record<string, unknown>;
+    const cat = ALLOWED_CATEGORIES.has(obj.category as DoubtCategory)
+      ? (obj.category as DoubtCategory)
+      : 'working';
+    return {
+      id: str(obj.id, 80, `doubt_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_'),
+      category: cat,
+      question: str(obj.question, 240, 'Customer question'),
+      answer: str(obj.answer, 1200, 'Bot response'),
+      active: Boolean(obj.active),
+    };
+  });
+
+  return {
+    profile: {
+      botName: str(p.botName, 80, 'Predictor Desk'),
+      productName: str(p.productName, 100, 'Smart Predictor'),
+      welcomeMessage: str(p.welcomeMessage, 1000, 'Haan bhai bolo, kya chahiye?'),
+      replyLanguage,
+      salesTone,
+      ownerPersona: str(p.ownerPersona, 800, ''),
+      discountPolicy: str(p.discountPolicy, 500, ''),
+      upiId: str(p.upiId, 100, ''),
+      paymentInstructions: str(p.paymentInstructions, 800, 'Scanner par pay karke screenshot bhej do.'),
+      appDownloadUrl: safeUrl(p.appDownloadUrl, 300),
+      appDeliveryMessage: str(
+        p.appDeliveryMessage,
+        1000,
+        'Payment approve ho gayi bhai! Ye raha aapka app.',
+      ),
+      ownerTelegramHandle: str(p.ownerTelegramHandle, 64, '@support'),
+      guardrails: str(p.guardrails, 800, ''),
+      trainingNotes: str(p.trainingNotes, 2000, ''),
+    },
+    plans,
+    doubts,
+  };
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '28mb' }));
+
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    const host = req.get('host');
+    const proto = req.get('x-forwarded-proto') || req.protocol;
+    if (host && proto === 'https') {
+      setDetectedPublicBaseUrl(`https://${host}`);
+    }
+    next();
+  });
+
+  app.get('/admin', (req, res) => {
+    const host = req.get('host') || '';
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
+    const origin = host ? `${proto}://${host}` : '';
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(generateAdminPanelHtml(origin));
+  });
+
+  app.get(['/health', '/api/health'], (_req, res) => {
+    const status = getLiveBotStatus();
+    res.json({
+      ok: true,
+      uptimeSeconds: Math.round((Date.now() - SERVER_BOOT_TIME) / 1000),
+      connected: status.connected,
+      webhookEnabled: status.webhookEnabled,
+      leadsCount: getRuntimeLeads().length,
+    });
+  });
+
+  // Universal UPI App Chooser redirect page for Telegram "Pay Now" button
+  app.get('/pay/upi', (req, res) => {
+    const activeCfg = getActiveBotConfig();
+    const rawPa = str(req.query.pa, 120) || activeCfg.profile.upiId;
+    const pa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(rawPa) ? rawPa : activeCfg.profile.upiId;
+    if (!pa) {
+      res.status(400).send('UPI ID is not configured yet.');
+      return;
+    }
+
+    const pn = str(req.query.pn, 80) || activeCfg.profile.productName || 'Smart Predictor';
+    const tn = str(req.query.tn, 100) || activeCfg.profile.productName || 'Predictor Plan';
+    const amNum = Number(req.query.am);
+    const hasAmount = Number.isFinite(amNum) && amNum > 0 && amNum <= 1000000;
+    const amStr = hasAmount ? String(Math.round(amNum)) : '';
+
+    const upiParams = new URLSearchParams({ pa, pn, cu: 'INR', tn });
+    if (amStr) upiParams.set('am', amStr);
+    const upiUrl = `upi://pay?${upiParams.toString()}`;
+    const androidIntentUrl = `intent://pay?${upiParams.toString()}#Intent;scheme=upi;end`;
+
+    const safeDisplayAmount = amStr ? `₹${Number(amStr).toLocaleString('en-IN')}` : 'Plan Amount';
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pay ${escapeHtml(safeDisplayAmount)} via UPI</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f1f5f9; padding: 16px; color: #0f172a; }
+    .card { width: 100%; max-width: 400px; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; text-align: center; box-shadow: 0 8px 24px rgba(15,23,42,0.06); }
+    .badge { display: inline-block; background: #e0f2fe; color: #0369a1; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; }
+    h1 { margin: 12px 0 4px; font-size: 32px; font-weight: 700; }
+    .note { margin: 0 0 16px; font-size: 13px; color: #475569; }
+    .upi-box { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 10px 12px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .upi-id { font-family: monospace; font-size: 13px; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .copy-btn { background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; color: #334155; }
+    .pay-btn { display: block; width: 100%; padding: 14px 18px; background: #0284c7; color: #fff; text-decoration: none; font-weight: 600; font-size: 15px; border-radius: 12px; margin-bottom: 10px; }
+    .alt-btn { display: block; width: 100%; padding: 11px 16px; background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; text-decoration: none; font-weight: 600; font-size: 13px; border-radius: 10px; }
+    .hint { margin-top: 16px; font-size: 12px; color: #64748b; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${escapeHtml(tn)}</span>
+    <h1>${escapeHtml(safeDisplayAmount)}</h1>
+    <p class="note">${escapeHtml(pn)}</p>
+    <div class="upi-box">
+      <span class="upi-id" id="upiText">${escapeHtml(pa)}</span>
+      <button type="button" class="copy-btn" onclick="copyUpi()">Copy UPI</button>
+    </div>
+    <a class="pay-btn" href="${escapeHtml(upiUrl)}">Open UPI App &amp; Pay ${escapeHtml(safeDisplayAmount)}</a>
+    <a class="alt-btn" href="${escapeHtml(androidIntentUrl)}">Choose PhonePe / GPay / Paytm / Bank App</a>
+    <p class="hint">Agar UPI app khud open na ho to upar <strong>Open UPI App</strong> par tap karein. Payment ke baad screenshot aur 12-digit UTR Telegram bot chat me bhej dein.</p>
+  </div>
+  <script>
+    const targetUpi = ${JSON.stringify(upiUrl)};
+    function copyUpi() {
+      const txt = ${JSON.stringify(pa)};
+      if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+      const btn = document.querySelector('.copy-btn');
+      if (btn) btn.textContent = 'Copied!';
+    }
+    setTimeout(function() {
+      try { window.location.href = targetUpi; } catch (e) {}
+    }, 120);
+  </script>
+</body>
+</html>`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(html);
+  });
+
+  app.get('/api/bot/status', (_req, res) => {
+    res.json(getLiveBotStatus());
+  });
+
+  app.get('/api/bot/config', (_req, res) => {
+    res.json(getActiveBotConfig());
+  });
+
+  app.post('/api/bot/config', (req, res) => {
+    const validated = validateBotConfig(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'Invalid bot configuration payload.' });
+      return;
+    }
+    const saved = setActiveBotConfig(validated);
+    res.json({ ok: true, config: saved, syncedAt: getLiveBotStatus().syncedAt });
+  });
+
+  // Live Behavior Rules (1-pending lock, 12-digit UTR, Post-approval Hosting/License Key, Custom Rules)
+  app.get('/api/bot/behavior', (_req, res) => {
+    res.json({ rules: getBotBehaviorRules() });
+  });
+
+  app.post('/api/bot/behavior', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updated = setBotBehaviorRules({
+      singlePendingRequestOnly:
+        typeof body.singlePendingRequestOnly === 'boolean'
+          ? body.singlePendingRequestOnly
+          : undefined,
+      requireUtrWithScreenshot:
+        typeof body.requireUtrWithScreenshot === 'boolean'
+          ? body.requireUtrWithScreenshot
+          : undefined,
+      autoReadScreenshotUtr:
+        typeof body.autoReadScreenshotUtr === 'boolean' ? body.autoReadScreenshotUtr : undefined,
+      utrDigitsRequired:
+        typeof body.utrDigitsRequired === 'number' ? body.utrDigitsRequired : undefined,
+      trackApprovedCustomers:
+        typeof body.trackApprovedCustomers === 'boolean' ? body.trackApprovedCustomers : undefined,
+      antiTimepassGuard:
+        typeof body.antiTimepassGuard === 'boolean' ? body.antiTimepassGuard : undefined,
+      qrFollowUpEnabled:
+        typeof body.qrFollowUpEnabled === 'boolean' ? body.qrFollowUpEnabled : undefined,
+      qrFollowUpDelayMinutes:
+        typeof body.qrFollowUpDelayMinutes === 'number' ? body.qrFollowUpDelayMinutes : undefined,
+      postApprovalHostingGuide:
+        typeof body.postApprovalHostingGuide === 'string'
+          ? body.postApprovalHostingGuide
+          : undefined,
+      postApprovalLicenseKeyGuide:
+        typeof body.postApprovalLicenseKeyGuide === 'string'
+          ? body.postApprovalLicenseKeyGuide
+          : undefined,
+      customWorkflowRules: Array.isArray(body.customWorkflowRules)
+        ? body.customWorkflowRules.map((r) => String(r))
+        : undefined,
+    });
+    res.json({ ok: true, rules: updated });
+  });
+
+  // Training Logs + AI Self-Modifying Voice/Text Bot Engineer + Chat Video Training
+  app.get('/api/bot/training-logs', (_req, res) => {
+    res.json({ logs: getTrainingLogs() });
+  });
+
+  app.post('/api/bot/train/command', async (req, res) => {
+    try {
+      const command = str(req.body?.command, 2000);
+      if (!command) {
+        res.status(400).json({ error: 'Command ya instruction likhna zaroori hai.' });
+        return;
+      }
+      const result = await analyzeOwnerModificationCommand(command, 'command');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Command analysis failed.',
+      });
+    }
+  });
+
+  app.post('/api/bot/train/voice', async (req, res) => {
+    try {
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const { base64, mimeType } = parseMediaDataUrl(dataUrl, 'audio/', 12 * 1024 * 1024);
+      const result = await analyzeOwnerVoiceTraining(base64, mimeType);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Voice training failed.',
+      });
+    }
+  });
+
+  app.post('/api/bot/train/video', async (req, res) => {
+    try {
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const { base64, mimeType } = parseMediaDataUrl(dataUrl, 'video/', 18 * 1024 * 1024);
+      const result = await analyzeChatVideoTraining(base64, mimeType);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Video training analysis failed.',
+      });
+    }
+  });
+
+  app.post('/api/bot/train/ai', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body.currentConfig) {
+        const validated = validateBotConfig(body.currentConfig);
+        if (validated) {
+          setActiveBotConfig(validated);
+        }
+      }
+
+      const commandText = str(body.message, 2500);
+      const modeRaw = str(body.mode, 40);
+      const mode =
+        modeRaw === 'customer_chat_example' || modeRaw === 'bot_mistake_fix' ? modeRaw : 'auto';
+
+      const audioParsed =
+        typeof body.audioDataUrl === 'string' && body.audioDataUrl.trim()
+          ? parseMediaDataUrl(body.audioDataUrl, 'audio/', 12 * 1024 * 1024)
+          : null;
+      const imageParsed =
+        typeof body.imageDataUrl === 'string' && body.imageDataUrl.trim()
+          ? parseMediaDataUrl(body.imageDataUrl, 'image/', 6 * 1024 * 1024)
+          : null;
+      const videoParsed =
+        typeof body.videoDataUrl === 'string' && body.videoDataUrl.trim()
+          ? parseMediaDataUrl(body.videoDataUrl, 'video/', 18 * 1024 * 1024)
+          : null;
+
+      const result = await runAiBotTrainer({
+        commandText,
+        audioBase64: audioParsed?.base64,
+        audioMimeType: audioParsed?.mimeType,
+        imageBase64: imageParsed?.base64,
+        imageMimeType: imageParsed?.mimeType,
+        videoBase64: videoParsed?.base64,
+        videoMimeType: videoParsed?.mimeType,
+        mode,
+        autoApply: true,
+      });
+
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'AI Bot Trainer request failed.',
+      });
+    }
+  });
+
+  // QR Scanner image upload / serve / reset
+  app.get('/api/bot/scanner', (_req, res) => {
+    const img = getScannerImageResponse();
+    res.setHeader('Content-Type', img.mimeType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(img.buffer);
+  });
+
+  app.post('/api/bot/scanner', (req, res) => {
+    try {
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const result = saveCustomScannerImage(dataUrl);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid scanner image.' });
+    }
+  });
+
+  app.delete('/api/bot/scanner', (_req, res) => {
+    clearCustomScannerImage();
+    res.json({ ok: true, scannerUrl: `/api/bot/scanner?v=${Date.now()}` });
+  });
+
+  app.get('/api/bot/screenshots/:filename', (req, res) => {
+    const file = readScreenshotFile(req.params.filename || '');
+    if (!file) {
+      res.status(404).json({ error: 'Screenshot not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(file.buffer);
+  });
+
+  app.get('/api/bot/leads', (_req, res) => {
+    res.json({ leads: getRuntimeLeads() });
+  });
+
+  app.post('/api/bot/leads/hydrate', (req, res) => {
+    const rawLeads = Array.isArray(req.body?.leads) ? (req.body.leads as CustomerLead[]) : [];
+    const merged = hydrateLeadsFromCloud(rawLeads);
+    res.json({ ok: true, leads: merged });
+  });
+
+  app.get('/api/bot/leads/:id', (req, res) => {
+    const lead = getLeadById(str(req.params.id, 100));
+    if (!lead) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    res.json({ lead });
+  });
+
+  app.patch('/api/bot/leads/:id', (req, res) => {
+    const id = str(req.params.id, 100);
+    const status = req.body?.status as LeadStatus;
+    if (!id || !ALLOWED_LEAD_STATUSES.has(status)) {
+      res.status(400).json({ error: 'Invalid lead status update.' });
+      return;
+    }
+    const updated = updateRuntimeLeadStatus(id, status);
+    if (!updated) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    res.json({ ok: true, lead: updated });
+  });
+
+  app.post('/api/bot/leads/:id/block', (req, res) => {
+    const id = str(req.params.id, 100);
+    const blocked = Boolean(req.body?.blocked);
+    const updated = setLeadBlockedState(id, blocked);
+    if (!updated) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    res.json({ ok: true, lead: updated });
+  });
+
+  app.post('/api/bot/leads/:id/reply', async (req, res) => {
+    try {
+      const id = str(req.params.id, 100);
+      const text = str(req.body?.text, 1500);
+      if (!id || !text) {
+        res.status(400).json({ error: 'Message text is required.' });
+        return;
+      }
+      const result = await sendDirectOwnerReplyToLead(id, text);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Direct reply failed.' });
+    }
+  });
+
+  app.post('/api/bot/followups/run', async (_req, res) => {
+    try {
+      const result = await runPendingQrFollowUps(true);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Follow-up run failed.' });
+    }
+  });
+
+  // Broadcast (Text + Image + Link together)
+  app.get('/api/bot/broadcasts', (_req, res) => {
+    res.json({ broadcasts: getBroadcastLogs() });
+  });
+
+  app.post('/api/bot/broadcast', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawAud = body.audience;
+      const audience: BroadcastAudience =
+        rawAud === 'approved' || rawAud === 'unpaid' ? rawAud : 'all';
+      const entry = await sendTelegramBroadcast({
+        audience,
+        text: str(body.text, 2000),
+        linkUrl: str(body.linkUrl, 400),
+        linkLabel: str(body.linkLabel, 40),
+        imageDataUrl: typeof body.imageDataUrl === 'string' ? body.imageDataUrl : undefined,
+        testOnly: Boolean(body.testOnly),
+      });
+      res.json({ ok: true, broadcast: entry });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Broadcast send failed.' });
+    }
+  });
+
+  // 24/7 Telegram Webhook Auto-Wakeup Endpoints
+  app.post('/api/telegram/webhook', async (req, res) => {
+    const secretHeader = str(req.header('x-telegram-bot-api-secret-token'), 128);
+    const update = (req.body ?? {}) as Record<string, unknown>;
+    const result = await handleTelegramWebhookUpdate(update, secretHeader);
+    if (!result.accepted) {
+      res.status(403).json({ ok: false, error: result.reason });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/bot/webhook/enable', async (req, res) => {
+    try {
+      const baseUrl = str(req.body?.baseUrl, 300);
+      const status = await enableTelegramWebhook(baseUrl);
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook setup failed.' });
+    }
+  });
+
+  app.post('/api/bot/webhook/disable', async (_req, res) => {
+    try {
+      const status = await disableTelegramWebhook();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook disable failed.' });
+    }
+  });
+
+  app.get('/api/bot/payments', (_req, res) => {
+    res.json({ payments: getPaymentRequests() });
+  });
+
+  app.post('/api/bot/payments/:id/review', async (req, res) => {
+    try {
+      const id = str(req.params.id, 100);
+      const decision = req.body?.decision;
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ error: 'Decision must be approved or rejected.' });
+        return;
+      }
+      const reviewed = await reviewPaymentRequest(id, decision);
+      res.json({ ok: true, ...reviewed });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Review failed.' });
+    }
+  });
+
+  // Human-Style Chat Simulator (Text)
+  app.post('/api/bot/simulate', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const message = str(body.message, 600);
+      const sessionId = str(body.sessionId, 60, 'sim_default').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const customerName = str(body.customerName, 80, 'Demo Customer');
+
+      if (!message) {
+        res.status(400).json({ error: 'Message is required.' });
+        return;
+      }
+
+      const rawHistory = Array.isArray(body.history) ? body.history.slice(-12) : [];
+      const history = rawHistory
+        .map((item) => {
+          const obj = (item ?? {}) as Record<string, unknown>;
+          return {
+            role: (obj.role === 'bot' ? 'bot' : 'customer') as 'customer' | 'bot',
+            text: str(obj.text, 1000),
+          };
+        })
+        .filter((h) => h.text.length > 0);
+
+      const inlineConfig = body.config ? validateBotConfig(body.config) : null;
+      const cfg = inlineConfig ?? getActiveBotConfig();
+      const leadId = `sim_${sessionId}`;
+
+      // If simulator customer previously uploaded screenshot and is now sending 12-digit UTR:
+      const utrCompletion = await tryCompleteAwaitingUtr({
+        leadId,
+        messageText: message,
+        config: cfg,
+      });
+      if (utrCompletion.handled && utrCompletion.botTurn) {
+        res.json({
+          botTurn: utrCompletion.botTurn,
+          sendScanner: false,
+          selectedPlan: utrCompletion.request?.planTitle || '',
+          detectedIntent: utrCompletion.status === 'submitted' ? 'payment_pending' : 'ready_to_buy',
+          lead: utrCompletion.lead,
+          createdPaymentRequest: utrCompletion.request,
+        });
+        return;
+      }
+
+      const result = await generateHumanBotReply({
+        message,
+        history,
+        config: cfg,
+        leadId,
+      });
+
+      const payBtn = result.sendScanner
+        ? buildPayNowInfoForChat({
+            selectedPlan: result.selectedPlan,
+            userText: message,
+            replyText: result.reply,
+            leadInterestedPlan: getLeadById(leadId)?.interestedPlan,
+            config: cfg,
+          })
+        : null;
+
+      const now = new Date().toISOString();
+      const scannerUrl = `/api/bot/scanner?v=${Date.now()}`;
+      const customerTurn: ChatTurn = {
+        id: `sim_u_${Date.now()}`,
+        role: 'customer',
+        text: message,
+        timestamp: now,
+      };
+      const botTurn: ChatTurn = {
+        id: `sim_b_${Date.now() + 1}`,
+        role: 'bot',
+        text: result.reply,
+        timestamp: new Date(Date.now() + 100).toISOString(),
+        imageUrl: result.sendScanner ? scannerUrl : undefined,
+        imageCaption: result.sendScanner ? `UPI ID: ${cfg.profile.upiId || 'Check Scanner'}` : undefined,
+        attachmentType: result.sendScanner ? 'scanner' : undefined,
+        paymentButton: payBtn ?? undefined,
+      };
+
+      const lead = appendTurnsToLead({
+        id: leadId,
+        customerName,
+        customerHandle: '@test_customer',
+        channel: 'simulator',
+        interestedPlan: payBtn?.planTitle || result.selectedPlan,
+        status: result.detectedIntent,
+        turns: [customerTurn, botTurn],
+        lastMessage: message,
+        scannerSent: result.sendScanner,
+      });
+
+      res.json({
+        botTurn,
+        sendScanner: result.sendScanner,
+        selectedPlan: result.selectedPlan,
+        detectedIntent: result.detectedIntent,
+        lead,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to generate bot reply right now.';
+      console.error('Simulate endpoint error:', message);
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Customer Sends Voice Note in Simulator -> Transcribe & Reply
+  app.post('/api/bot/simulate-voice', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : '';
+      const sessionId = str(body.sessionId, 60, 'sim_default').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const customerName = str(body.customerName, 80, 'Demo Customer');
+      const { base64, mimeType } = parseMediaDataUrl(dataUrl, 'audio/', 10 * 1024 * 1024);
+
+      const transcript =
+        (await transcribeAudioBase64(base64, mimeType)) ||
+        'Bhai mujhe predictor ke baare me jaankari chahiye.';
+
+      const rawHistory = Array.isArray(body.history) ? body.history.slice(-12) : [];
+      const history = rawHistory
+        .map((item) => {
+          const obj = (item ?? {}) as Record<string, unknown>;
+          return {
+            role: (obj.role === 'bot' ? 'bot' : 'customer') as 'customer' | 'bot',
+            text: str(obj.text, 1000),
+          };
+        })
+        .filter((h) => h.text.length > 0);
+
+      const inlineConfig = body.config ? validateBotConfig(body.config) : null;
+      const cfg = inlineConfig ?? getActiveBotConfig();
+
+      const result = await generateHumanBotReply({
+        message: transcript,
+        history,
+        config: cfg,
+        isVoiceInput: true,
+        leadId: `sim_${sessionId}`,
+      });
+
+      const simVoiceLeadId = `sim_${sessionId}`;
+      const payBtn = result.sendScanner
+        ? buildPayNowInfoForChat({
+            selectedPlan: result.selectedPlan,
+            userText: transcript,
+            replyText: result.reply,
+            leadInterestedPlan: getLeadById(simVoiceLeadId)?.interestedPlan,
+            config: cfg,
+          })
+        : null;
+
+      const now = new Date().toISOString();
+      const customerTurn: ChatTurn = {
+        id: `sim_v_${Date.now()}`,
+        role: 'customer',
+        text: `[Voice Note] ${transcript}`,
+        timestamp: now,
+        attachmentType: 'voice_note',
+        voiceTranscript: transcript,
+      };
+      const botTurn: ChatTurn = {
+        id: `sim_b_${Date.now() + 1}`,
+        role: 'bot',
+        text: result.reply,
+        timestamp: new Date(Date.now() + 100).toISOString(),
+        imageUrl: result.sendScanner ? `/api/bot/scanner?v=${Date.now()}` : undefined,
+        imageCaption: result.sendScanner ? `UPI ID: ${cfg.profile.upiId || 'Check Scanner'}` : undefined,
+        attachmentType: result.sendScanner ? 'scanner' : undefined,
+        paymentButton: payBtn ?? undefined,
+      };
+
+      const lead = appendTurnsToLead({
+        id: simVoiceLeadId,
+        customerName,
+        customerHandle: '@test_customer',
+        channel: 'simulator',
+        interestedPlan: payBtn?.planTitle || result.selectedPlan,
+        status: result.detectedIntent,
+        turns: [customerTurn, botTurn],
+        lastMessage: `[Voice] ${transcript}`,
+        scannerSent: result.sendScanner,
+      });
+
+      res.json({
+        ok: true,
+        transcript,
+        customerTurn,
+        botTurn,
+        selectedPlan: result.selectedPlan,
+        lead,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not process voice message.',
+      });
+    }
+  });
+
+  app.post('/api/bot/simulate-payment', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sessionId = str(body.sessionId, 60, 'sim_default').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const customerName = str(body.customerName, 80, 'Demo Customer');
+      const planTitle = str(body.planTitle, 80, '');
+      const customerNote = str(body.note, 300, 'Payment kar diya bhai, ye raha screenshot.');
+      const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : '';
+      const inlineConfig = body.config ? validateBotConfig(body.config) : null;
+
+      let screenshotUrl = '';
+      if (dataUrl) {
+        screenshotUrl = saveScreenshotDataUrl(dataUrl);
+      } else {
+        const amount = inlineConfig?.plans[0]?.priceInr ?? 599;
+        const sampleSvg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220">
+  <rect width="320" height="220" rx="14" fill="#F0FDF4" stroke="#BBF7D0" stroke-width="2"/>
+  <circle cx="160" cy="52" r="22" fill="#16A34A"/>
+  <path d="M150 52 l7 7 l14 -14" stroke="#FFFFFF" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="160" y="102" text-anchor="middle" fill="#14532D" font-family="system-ui, sans-serif" font-size="16" font-weight="700">Payment Successful</text>
+  <text x="160" y="128" text-anchor="middle" fill="#0F172A" font-family="monospace" font-size="20" font-weight="700">₹${amount}</text>
+  <text x="160" y="156" text-anchor="middle" fill="#475569" font-family="monospace" font-size="11">UPI Ref: UTR${String(Date.now()).slice(-8)}</text>
+  <text x="160" y="182" text-anchor="middle" fill="#64748B" font-family="system-ui, sans-serif" font-size="11">Test Payment Screenshot</text>
+</svg>`;
+        screenshotUrl = `data:image/svg+xml;base64,${Buffer.from(sampleSvg, 'utf-8').toString('base64')}`;
+      }
+
+      const submission = await handleCustomerScreenshotSubmission({
+        leadId: `sim_${sessionId}`,
+        telegramChatId: null,
+        customerName,
+        customerHandle: '@test_customer',
+        channel: 'simulator',
+        planTitle,
+        screenshotUrl,
+        customerNote,
+        config: inlineConfig ?? undefined,
+      });
+
+      res.json({
+        ok: true,
+        ...submission,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Screenshot upload failed.' });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  startTelegramBotIfConfigured();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PredictorBot Studio server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();
