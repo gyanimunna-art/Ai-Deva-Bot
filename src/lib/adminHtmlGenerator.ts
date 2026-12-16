@@ -6,386 +6,694 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>PredictorBot Admin Panel</title>
+  <title>Admin Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #f1f5f9;
-      --surface: #ffffff;
-      --ink: #0f172a;
-      --muted: #64748b;
-      --border: #e2e8f0;
-      --brand: #0284c7;
-      --brand-dark: #0369a1;
-      --green: #16a34a;
-      --green-dark: #15803d;
-      --red: #dc2626;
-      --amber: #d97706;
+      --bg: #080c14;
+      --surface: #101724;
+      --surface-2: #0b111c;
+      --border: #1e293b;
+      --border-strong: #2c3b52;
+      --ink: #f1f5f9;
+      --ink-2: #cbd5e1;
+      --muted: #8b9bb4;
+      --accent: #0ea5e9;
+      --accent-hover: #0284c7;
+      --green: #10b981;
+      --green-dim: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
+      --red-dim: rgba(239, 68, 68, 0.14);
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    body {
+    html, body {
       margin: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 0;
       background: var(--bg);
       color: var(--ink);
-      padding-bottom: 76px;
+      font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    body { padding-bottom: 84px; }
+    h1, h2, h3, .display {
+      font-family: 'Plus Jakarta Sans', 'DM Sans', sans-serif;
+      letter-spacing: -0.015em;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
     }
     header {
       position: sticky;
       top: 0;
-      z-index: 30;
-      background: #0f172a;
-      color: #fff;
-      padding: 12px 14px;
+      z-index: 40;
+      background: rgba(8, 12, 20, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.16);
     }
-    .brand-title { font-size: 15px; font-weight: 700; line-height: 1.2; }
-    .brand-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
-    .header-actions { display: flex; align-items: center; gap: 6px; }
-    .status-dot {
-      display: inline-block;
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #94a3b8;
-      margin-right: 4px;
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: #132238;
+      border: 1px solid #233a5c;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
-    .status-dot.online { background: #22c55e; }
-    .status-dot.offline { background: #ef4444; }
-    .icon-btn {
-      background: rgba(255, 255, 255, 0.12);
-      color: #fff;
-      border: 1px solid rgba(255, 255, 255, 0.18);
+    .brand-title { font-size: 14px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .brand-sub { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
+    .conn-dot.online { background: var(--green); }
+    .conn-dot.offline { background: var(--red); }
+    .hdr-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .hdr-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-height: 36px;
+      padding: 0 10px;
       border-radius: 8px;
-      padding: 6px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--ink-2);
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
-    .icon-btn:active { opacity: 0.8; }
-    main { max-width: 720px; margin: 0 auto; padding: 12px; }
+    .hdr-btn:active { opacity: 0.75; }
+    main { max-width: 820px; margin: 0 auto; padding: 14px; }
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      margin-bottom: 12px;
+      gap: 10px;
+      margin-bottom: 14px;
     }
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 10px;
-      text-align: center;
+      padding: 12px;
     }
-    .kpi-num { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
-    .kpi-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--ink); }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 14px;
+      padding: 16px;
       margin-bottom: 12px;
-      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
     }
-    .card-title { font-size: 15px; font-weight: 700; margin: 0 0 4px; }
-    .card-sub { font-size: 12px; color: var(--muted); margin: 0 0 12px; line-height: 1.4; }
-    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .pill-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 10px; }
-    .pill {
+    .card-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .card-title { font-size: 15px; font-weight: 700; margin: 0; color: var(--ink); }
+    .card-sub { font-size: 12px; color: var(--muted); margin: 4px 0 0; line-height: 1.45; }
+    .seg-bar {
+      display: flex;
+      gap: 4px;
+      padding: 4px;
+      background: var(--surface-2);
       border: 1px solid var(--border);
-      background: #fff;
-      color: #475569;
-      border-radius: 9px;
-      padding: 6px 11px;
+      border-radius: 10px;
+      overflow-x: auto;
+      margin-bottom: 12px;
+    }
+    .seg-btn {
+      flex: 1 0 auto;
+      min-height: 36px;
+      padding: 0 12px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
       font-size: 12px;
       font-weight: 600;
-      white-space: nowrap;
       cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
     }
-    .pill.active { background: var(--brand); border-color: var(--brand); color: #fff; }
-    .badge {
-      display: inline-block;
-      padding: 3px 8px;
-      border-radius: 6px;
-      font-size: 11px;
-      font-weight: 700;
-    }
-    .b-pending { background: #fef3c7; color: #b45309; }
-    .b-approved { background: #dcfce7; color: #15803d; }
-    .b-rejected { background: #fee2e2; color: #b91c1c; }
-    .b-tg { background: #e0f2fe; color: #0369a1; }
-    .b-sim { background: #f1f5f9; color: #475569; }
-    label.field { display: block; margin-bottom: 10px; }
-    label.field span { display: block; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 4px; }
+    .seg-btn.active { background: #192438; color: var(--ink); border: 1px solid #283956; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    label.field { display: block; margin-bottom: 12px; }
+    label.field > span { display: block; font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 5px; }
     input[type="text"], input[type="url"], input[type="number"], textarea, select {
       width: 100%;
-      padding: 10px 11px;
-      font-size: 14px;
-      border: 1px solid #cbd5e1;
-      border-radius: 10px;
-      background: #f8fafc;
+      padding: 10px 12px;
+      font-size: 13px;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      background: var(--surface-2);
       color: var(--ink);
       font-family: inherit;
     }
     input:focus, textarea:focus, select:focus {
       outline: none;
-      border-color: var(--brand);
-      background: #fff;
+      border-color: var(--accent);
     }
+    textarea { resize: vertical; line-height: 1.45; }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
-      border: none;
-      border-radius: 10px;
-      padding: 10px 14px;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 15px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      font-family: inherit;
       font-size: 13px;
-      font-weight: 700;
+      font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
     }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .btn-primary { background: var(--brand); color: #fff; }
-    .btn-green { background: var(--green); color: #fff; }
-    .btn-red { background: #fff; color: var(--red); border: 1px solid #fecaca; }
-    .btn-ghost { background: #f1f5f9; color: #334155; border: 1px solid var(--border); }
+    .btn-sm { min-height: 36px; padding: 0 11px; font-size: 12px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #041322; font-weight: 700; }
+    .btn-primary:hover { background: #38bdf8; }
+    .btn-green { background: var(--green); color: #031c13; font-weight: 700; }
+    .btn-red { background: var(--red-dim); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .btn-ghost { background: var(--surface-2); color: var(--ink-2); border-color: var(--border-strong); }
     .btn-block { width: 100%; }
-    .btn-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-    .shot-img {
-      width: 100%;
-      max-height: 240px;
-      object-fit: contain;
-      background: #f8fafc;
-      border: 1px solid var(--border);
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    @media (min-width: 640px) { .grid-4 { grid-template-columns: repeat(4, 1fr); } }
+    .shot-wrap {
+      position: relative;
+      margin-top: 10px;
+      background: #05080f;
+      border: 1px solid var(--border-strong);
       border-radius: 10px;
-      margin-top: 8px;
+      overflow: hidden;
       cursor: zoom-in;
     }
-    .utr-box {
+    .shot-img {
+      width: 100%;
+      height: 260px;
+      object-fit: contain;
+      display: block;
+    }
+    .shot-zoom-tag {
+      position: absolute;
+      bottom: 8px;
+      right: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 9px;
+      border-radius: 7px;
+      background: rgba(8, 12, 20, 0.88);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .utr-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      background: #f8fafc;
-      border: 1px dashed #94a3b8;
-      border-radius: 8px;
-      padding: 8px 10px;
-      margin-top: 8px;
-      font-family: monospace;
-      font-size: 13px;
-      font-weight: 700;
+      gap: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-top: 10px;
     }
+    .utr-val { font-size: 15px; font-weight: 700; color: var(--ink); letter-spacing: 0.03em; }
+    .meta-line { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .data-cell-lbl { display: block; font-size: 11px; color: var(--muted); }
+    .data-cell-val { display: block; font-size: 13px; font-weight: 600; color: var(--ink); margin-top: 2px; }
+    .status-txt { font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
+    .st-pending { color: var(--amber); }
+    .st-approved { color: var(--green); }
+    .st-rejected { color: var(--red); }
+    .st-tg { color: var(--accent); }
     .chat-box {
-      max-height: 250px;
+      max-height: 270px;
       overflow-y: auto;
-      background: #f8fafc;
+      background: var(--surface-2);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px;
+      padding: 12px;
       margin: 10px 0;
     }
-    .turn { margin-bottom: 8px; font-size: 13px; line-height: 1.45; }
-    .turn-c { color: #0f172a; }
-    .turn-b { color: #334155; }
-    .quick-chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; }
-    .chip {
-      background: #e0f2fe;
-      color: #0369a1;
-      border: 1px solid #bae6fd;
+    .turn { margin-bottom: 10px; font-size: 13px; line-height: 1.5; }
+    .turn-c { color: var(--ink); }
+    .turn-b { color: var(--ink-2); }
+    .turn-role { font-size: 11px; font-weight: 700; color: var(--muted); display: block; margin-bottom: 1px; }
+    .quick-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 6px; }
+    .chip-btn {
+      background: var(--surface-2);
+      color: var(--ink-2);
+      border: 1px solid var(--border-strong);
       border-radius: 8px;
-      padding: 5px 9px;
+      padding: 7px 10px;
       font-size: 11px;
       font-weight: 600;
       white-space: nowrap;
       cursor: pointer;
     }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .toggle-row:last-child { border-bottom: none; }
+    .qr-box {
+      width: 176px;
+      height: 176px;
+      background: #fff;
+      border-radius: 10px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .qr-box img { width: 100%; height: 100%; object-fit: contain; }
     .bottom-nav {
       position: fixed;
       bottom: 0;
       left: 0;
       right: 0;
-      z-index: 40;
-      background: #fff;
+      z-index: 45;
+      background: rgba(11, 17, 28, 0.96);
+      backdrop-filter: blur(12px);
       border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      height: 62px;
-      box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.06);
+      height: 64px;
     }
     .nav-btn {
       background: transparent;
       border: none;
       color: var(--muted);
+      font-family: inherit;
       font-size: 11px;
       font-weight: 600;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 2px;
+      gap: 4px;
       cursor: pointer;
       position: relative;
+      padding: 0;
     }
-    .nav-btn.active { color: var(--brand); }
-    .nav-ico { font-size: 16px; line-height: 1; }
-    .nav-count {
+    .nav-btn.active { color: var(--accent); }
+    .nav-badge {
       position: absolute;
-      top: 5px;
-      right: 14%;
-      background: var(--red);
-      color: #fff;
+      top: 7px;
+      right: 16%;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 4px;
+      border-radius: 6px;
+      background: var(--amber);
+      color: #080c14;
       font-size: 10px;
-      font-weight: 800;
-      padding: 1px 5px;
-      border-radius: 999px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
     }
     .hidden { display: none !important; }
     .toast {
       position: fixed;
-      bottom: 74px;
+      bottom: 78px;
       left: 50%;
       transform: translateX(-50%);
-      z-index: 60;
-      background: #0f172a;
-      color: #fff;
-      padding: 9px 14px;
+      z-index: 70;
+      background: #172236;
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+      padding: 10px 16px;
       border-radius: 10px;
       font-size: 12px;
       font-weight: 600;
       max-width: 92vw;
       text-align: center;
-      box-shadow: 0 6px 18px rgba(15, 23, 42, 0.25);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
     }
     .modal {
       position: fixed;
       inset: 0;
-      z-index: 70;
-      background: rgba(15, 23, 42, 0.88);
+      z-index: 80;
+      background: rgba(4, 7, 13, 0.94);
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 16px;
+      padding: 14px;
     }
-    .modal img { max-width: 100%; max-height: 86vh; border-radius: 10px; }
-    .empty { text-align: center; padding: 26px 12px; color: var(--muted); font-size: 13px; }
+    .modal-bar {
+      width: 100%;
+      max-width: 720px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .modal img { max-width: 100%; max-height: 82vh; object-fit: contain; border-radius: 10px; border: 1px solid var(--border-strong); }
+    .empty { text-align: center; padding: 30px 14px; color: var(--muted); font-size: 13px; }
+    .attach-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      font-size: 12px;
+      color: var(--ink-2);
+      margin-bottom: 8px;
+    }
+    .sim-msg {
+      padding: 9px 11px;
+      border-radius: 9px;
+      margin-bottom: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+      border: 1px solid var(--border);
+    }
+    .sim-c { background: #132238; border-color: #1f3657; color: var(--ink); }
+    .sim-b { background: var(--surface-2); color: var(--ink-2); }
   </style>
 </head>
 <body>
   <header>
-    <div>
-      <div class="brand-title" id="hdrTitle">PredictorBot Admin</div>
-      <div class="brand-sub">
-        <span class="status-dot" id="connDot"></span>
-        <span id="connText">Connecting...</span>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+      </div>
+      <div style="min-width:0;">
+        <div class="brand-title" id="hdrTitle">Admin Console</div>
+        <div class="brand-sub">
+          <span class="conn-dot" id="connDot"></span>
+          <span id="connText">Connecting...</span>
+        </div>
       </div>
     </div>
-    <div class="header-actions">
-      <button type="button" class="icon-btn" onclick="toggleSound()" id="soundBtn">Alert ON</button>
-      <button type="button" class="icon-btn" onclick="refreshAll(true)">Refresh</button>
+    <div class="hdr-actions">
+      <button type="button" class="hdr-btn" onclick="toggleSound()" id="soundBtn">Alert ON</button>
+      <button type="button" class="hdr-btn" onclick="refreshAll(true)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        Sync
+      </button>
     </div>
   </header>
 
   <main>
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-num" style="color: var(--amber)" id="kpiPending">0</div>
-        <div class="kpi-lbl">Pending Pay</div>
+        <div class="kpi-lbl">Pending Verify</div>
+        <div class="kpi-val mono" style="color: var(--amber)" id="kpiPending">0</div>
       </div>
       <div class="kpi">
-        <div class="kpi-num" style="color: var(--brand)" id="kpiTg">0</div>
         <div class="kpi-lbl">Telegram Users</div>
+        <div class="kpi-val mono" style="color: var(--accent)" id="kpiTg">0</div>
       </div>
       <div class="kpi">
-        <div class="kpi-num" style="color: var(--green)" id="kpiApproved">0</div>
-        <div class="kpi-lbl">Approved</div>
+        <div class="kpi-lbl">Approved Buyers</div>
+        <div class="kpi-val mono" style="color: var(--green)" id="kpiApproved">0</div>
       </div>
     </div>
 
     <!-- TAB 1: PAYMENT APPROVALS -->
     <section id="tab-approvals">
-      <div class="pill-row">
-        <button type="button" class="pill active" onclick="setPayFilter('pending', this)">Pending</button>
-        <button type="button" class="pill" onclick="setPayFilter('approved', this)">Approved</button>
-        <button type="button" class="pill" onclick="setPayFilter('rejected', this)">Rejected</button>
-        <button type="button" class="pill" onclick="setPayFilter('all', this)">All</button>
+      <div class="seg-bar">
+        <button type="button" class="seg-btn active" onclick="setPayFilter('pending', this)">Pending</button>
+        <button type="button" class="seg-btn" onclick="setPayFilter('approved', this)">Approved</button>
+        <button type="button" class="seg-btn" onclick="setPayFilter('rejected', this)">Rejected</button>
+        <button type="button" class="seg-btn" onclick="setPayFilter('all', this)">All Requests</button>
       </div>
       <div id="paymentsList"></div>
     </section>
 
-    <!-- TAB 2: CUSTOMERS & DIRECT REPLY -->
-    <section id="tab-leads" class="hidden">
-      <div class="card" style="padding: 10px 12px;">
-        <input type="text" id="leadSearch" placeholder="Customer naam, @username ya message search karein..." oninput="renderLeads()" />
-        <div class="pill-row" style="margin-top: 8px; margin-bottom: 0;">
-          <button type="button" class="pill active" onclick="setLeadFilter('telegram', this)">Live Telegram</button>
-          <button type="button" class="pill" onclick="setLeadFilter('ready_to_buy', this)">QR Sent</button>
-          <button type="button" class="pill" onclick="setLeadFilter('payment_pending', this)">Pay Pending</button>
-          <button type="button" class="pill" onclick="setLeadFilter('approved', this)">Approved</button>
-          <button type="button" class="pill" onclick="setLeadFilter('all', this)">All Chats</button>
+    <!-- TAB 2: CHATS, LIVE TEST & BROADCAST -->
+    <section id="tab-chats" class="hidden">
+      <div class="seg-bar">
+        <button type="button" class="seg-btn active" onclick="switchChatSub('leads', this)">Customer Leads</button>
+        <button type="button" class="seg-btn" onclick="switchChatSub('sim', this)">Live Bot Test</button>
+        <button type="button" class="seg-btn" onclick="switchChatSub('broadcast', this)">Broadcast</button>
+      </div>
+
+      <!-- Sub 2A: Leads -->
+      <div id="chat-sub-leads">
+        <div class="card" style="padding: 12px;">
+          <input type="text" id="leadSearch" placeholder="Search customer name, @handle, plan or message..." oninput="renderLeads()" />
+          <div class="seg-bar" style="margin-top: 10px; margin-bottom: 0;">
+            <button type="button" class="seg-btn active" onclick="setLeadFilter('telegram', this)">Live Telegram</button>
+            <button type="button" class="seg-btn" onclick="setLeadFilter('all', this)">All Chats</button>
+            <button type="button" class="seg-btn" onclick="setLeadFilter('ready_to_buy', this)">QR Sent</button>
+            <button type="button" class="seg-btn" onclick="setLeadFilter('payment_pending', this)">Pay Pending</button>
+            <button type="button" class="seg-btn" onclick="setLeadFilter('approved', this)">Approved</button>
+          </div>
+        </div>
+        <div id="leadsList"></div>
+        <div id="leadDetailCard" class="hidden"></div>
+      </div>
+
+      <!-- Sub 2B: Live Simulator Test -->
+      <div id="chat-sub-sim" class="hidden">
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <h2 class="card-title">Live Bot Reply Test</h2>
+              <p class="card-sub">Train karne ke baad turant customer bankar test karein ki bot sahi plans aur style me jawab de raha hai ya nahi.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="resetSimChat()">Reset Chat</button>
+          </div>
+          <div id="simFeed" class="chat-box" style="max-height: 310px;"></div>
+          <div style="display:flex;gap:8px;">
+            <input type="text" id="simInput" placeholder="Customer message likho (e.g. Plans batao)..." />
+            <button type="button" class="btn btn-primary" id="simSendBtn" onclick="sendSimTest()">Send</button>
+          </div>
         </div>
       </div>
-      <div id="leadsList"></div>
-      <div id="leadDetailCard" class="hidden"></div>
+
+      <!-- Sub 2C: Broadcast -->
+      <div id="chat-sub-broadcast" class="hidden">
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <h2 class="card-title">Telegram Broadcast</h2>
+              <p class="card-sub">Sabhi Telegram users ya sirf Unpaid leads ko Photo, Text aur Link button ek click me bhejein.</p>
+            </div>
+          </div>
+          <label class="field">
+            <span>Target Audience</span>
+            <select id="bcAudience">
+              <option value="unpaid">Unpaid Leads Only</option>
+              <option value="all">All Telegram Users</option>
+              <option value="approved">Approved Buyers Only</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Message Text</span>
+            <textarea id="bcText" rows="4" placeholder="Aaj ke special offer ya update ka message likho..."></textarea>
+          </label>
+          <label class="field">
+            <span>Photo Attachment (Optional)</span>
+            <input type="file" id="bcImageFile" accept="image/png,image/jpeg,image/webp" onchange="readBcImage(this)" />
+          </label>
+          <div class="grid-2" style="margin-bottom: 12px;">
+            <label class="field" style="margin:0;">
+              <span>Button Label</span>
+              <input type="text" id="bcLinkLabel" placeholder="Join Channel" />
+            </label>
+            <label class="field" style="margin:0;">
+              <span>Button URL</span>
+              <input type="url" id="bcLinkUrl" placeholder="https://t.me/..." />
+            </label>
+          </div>
+          <div class="grid-2">
+            <button type="button" class="btn btn-ghost" onclick="sendBroadcast(true)">Test Owner</button>
+            <button type="button" class="btn btn-primary" onclick="sendBroadcast(false)">Send All</button>
+          </div>
+        </div>
+        <div id="bcHistory"></div>
+      </div>
     </section>
 
-    <!-- TAB 3: BROADCAST -->
-    <section id="tab-broadcast" class="hidden">
+    <!-- TAB 3: TRAIN BOT (AI ENGINEER + VIDEO + VOICE + SCREENSHOT + RULES + DOUBTS) -->
+    <section id="tab-train" class="hidden">
       <div class="card">
-        <h2 class="card-title">Telegram Broadcast (Offer / Alert)</h2>
-        <p class="card-sub">Ek click me sabhi Telegram users ya sirf Unpaid leads ko Photo + Text + Link button bhejein.</p>
-        <label class="field">
-          <span>Kisko Bhejna Hai?</span>
-          <select id="bcAudience">
-            <option value="unpaid">Sirf Unpaid Leads (Jinhone abhi buy nahi kiya)</option>
-            <option value="all">Sabhi Telegram Users</option>
-            <option value="approved">Sirf Approved Customers (App Update)</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Message Text</span>
-          <textarea id="bcText" rows="4" placeholder="Bhai aaj VIP Predictor par special offer chal raha hai..."></textarea>
-        </label>
-        <label class="field">
-          <span>Image Upload (Optional)</span>
-          <input type="file" id="bcImageFile" accept="image/png,image/jpeg,image/webp" onchange="readBcImage(this)" />
-        </label>
-        <div class="btn-grid2" style="margin-top: 0; margin-bottom: 10px;">
-          <label class="field" style="margin:0;">
-            <span>Button Name (Optional)</span>
-            <input type="text" id="bcLinkLabel" placeholder="Join Channel / Buy Now" />
-          </label>
-          <label class="field" style="margin:0;">
-            <span>Button Link URL (Optional)</span>
-            <input type="url" id="bcLinkUrl" placeholder="https://t.me/..." />
-          </label>
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">AI Bot Engineer (Train &amp; Modify Live Bot)</h2>
+            <p class="card-sub">Chat Video, Screenshot, Voice Note ya Text instruction bhejein — AI seedha aapka live bot update karega.</p>
+          </div>
         </div>
-        <div class="btn-grid2">
-          <button type="button" class="btn btn-ghost" onclick="sendBroadcast(true)">Test Owner Telegram</button>
-          <button type="button" class="btn btn-primary" onclick="sendBroadcast(false)">Send Broadcast</button>
+
+        <div class="seg-bar">
+          <button type="button" class="seg-btn active" onclick="setTrainMode('auto', this)">AI Change</button>
+          <button type="button" class="seg-btn" onclick="setTrainMode('customer_chat_example', this)">Chat Video / Example</button>
+          <button type="button" class="seg-btn" onclick="setTrainMode('bot_mistake_fix', this)">Fix Bot Mistake</button>
+        </div>
+
+        <div class="quick-row">
+          <button type="button" class="chip-btn" onclick="fillTrainPrompt('Sirf mere active plans hi customer ko batana, purane default plans mat bolna.')">Only Active Plans Rule</button>
+          <button type="button" class="chip-btn" onclick="fillTrainPrompt('Customer agar scam ya loss ka bole to pehle trust dilao aur sabse chhota plan suggest karo.')">Trust &amp; Small Plan</button>
+          <button type="button" class="chip-btn" onclick="fillTrainPrompt('Discount maange to politely bolo ki rates fixed hain.')">Fixed Price Rule</button>
+        </div>
+
+        <div id="trainAttachPreview" class="hidden"></div>
+
+        <label class="field">
+          <span>Instruction / Note</span>
+          <textarea id="trainMsgInput" rows="3" placeholder="Likho bot ko kya change karna hai ya video/screenshot ke baare me note likho..."></textarea>
+        </label>
+
+        <input type="file" id="trainImgFile" class="hidden" accept="image/png,image/jpeg,image/webp" onchange="onTrainFile(this, 'image')" />
+        <input type="file" id="trainVidFile" class="hidden" accept="video/mp4,video/webm,video/quicktime" onchange="onTrainFile(this, 'video')" />
+        <input type="file" id="trainAudFile" class="hidden" accept="audio/*" onchange="onTrainFile(this, 'audio')" />
+
+        <div class="grid-4" style="margin-bottom: 10px;">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('trainVidFile').click()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect width="15" height="14" x="1" y="5" rx="2" ry="2"/></svg>
+            Video
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('trainImgFile').click()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+            Photo
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('trainAudFile').click()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            Audio
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="trainSendBtn" onclick="submitAiTrain()">
+            Apply Live
+          </button>
+        </div>
+
+        <div id="trainReplyBox" class="hidden"></div>
+      </div>
+
+      <!-- Behavior Switches & Guides -->
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Automation Rules &amp; Post-Approval Guides</h2>
+            <p class="card-sub">Payment lock, UTR verification, spam guard aur App dene ke baad ke rules control karein.</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="saveBehaviorRules()">Save Rules</button>
+        </div>
+        <div id="behaviorSwitches"></div>
+        <div style="margin-top: 12px;">
+          <label class="field">
+            <span>Post-Approval Hosting Guide</span>
+            <textarea id="ruleHostingGuide" rows="3"></textarea>
+          </label>
+          <label class="field" style="margin-bottom:0;">
+            <span>Post-Approval License Key Guide</span>
+            <textarea id="ruleLicenseGuide" rows="3"></textarea>
+          </label>
         </div>
       </div>
-      <div id="bcHistory"></div>
-    </section>
 
-    <!-- TAB 4: QUICK PLANS, UPI & APP LINK -->
-    <section id="tab-settings" class="hidden">
+      <!-- Customer Doubts Q&A -->
       <div class="card">
-        <h2 class="card-title">UPI, App Link &amp; Seller Settings</h2>
-        <p class="card-sub">Yahan badlaav karke Save dabayein — live bot turant update ho jayega.</p>
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Verified Q&amp;A Answers</h2>
+            <p class="card-sub">Customer ke common sawalon ke exact jawab yahan add ya remove karein.</p>
+          </div>
+        </div>
         <label class="field">
-          <span>Bot Name</span>
-          <input type="text" id="cfgBotName" />
+          <span>Customer Sawal</span>
+          <input type="text" id="newDoubtQ" placeholder="e.g. Real hai ya fake?" />
         </label>
         <label class="field">
-          <span>UPI ID (QR &amp; Pay Now Button ke liye)</span>
+          <span>Bot ka Jawab</span>
+          <textarea id="newDoubtA" rows="2" placeholder="Natural Hinglish jawab likhein..."></textarea>
+        </label>
+        <button type="button" class="btn btn-ghost btn-block" style="margin-bottom: 12px;" onclick="addDoubtItem()">Add Q&amp;A Answer</button>
+        <div id="doubtsList"></div>
+      </div>
+
+      <!-- Training History -->
+      <div class="card">
+        <h3 class="card-title" style="margin-bottom: 8px;">Recent Training Logs</h3>
+        <div id="trainLogsList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: PLANS, UPI & QR SCANNER -->
+    <section id="tab-plans" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">UPI QR Scanner Image</h2>
+            <p class="card-sub">Jab customer plan confirm karega to yahi QR photo Telegram par bheji jayegi.</p>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <div class="qr-box">
+            <img id="qrPreviewImg" src="" alt="QR Scanner Preview" />
+          </div>
+          <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:8px;">
+            <input type="file" id="qrUploadFile" class="hidden" accept="image/png,image/jpeg,image/webp" onchange="uploadScannerFile(this)" />
+            <button type="button" class="btn btn-primary btn-sm" onclick="document.getElementById('qrUploadFile').click()">Upload Custom QR</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="resetScannerImage()">Reset Default QR</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Seller Profile, UPI &amp; App Link</h2>
+            <p class="card-sub">Badlaav karke neeche Sync Live Bot dabayein.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Bot Name</span>
+            <input type="text" id="cfgBotName" />
+          </label>
+          <label class="field">
+            <span>Reply Language</span>
+            <select id="cfgLang">
+              <option value="hinglish">Hinglish</option>
+              <option value="hindi">Hindi</option>
+              <option value="english">English</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Product Name</span>
+          <input type="text" id="cfgProductName" />
+        </label>
+        <label class="field">
+          <span>UPI ID (Pay Now &amp; QR ke liye)</span>
           <input type="text" id="cfgUpiId" placeholder="yourname@okaxis" />
         </label>
         <label class="field">
-          <span>App Download Link (Approval ke baad automatic jata hai)</span>
+          <span>App Download Link (Approval ke baad auto-delivery)</span>
           <input type="url" id="cfgAppUrl" placeholder="https://..." />
         </label>
         <label class="field">
@@ -400,72 +708,85 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           <span>Discount Policy / Bargaining Rule</span>
           <textarea id="cfgDiscount" rows="2"></textarea>
         </label>
+        <label class="field">
+          <span>Training Style Notes</span>
+          <textarea id="cfgNotes" rows="3"></textarea>
+        </label>
         <button type="button" class="btn btn-primary btn-block" onclick="saveBasicConfig()">Save &amp; Sync Live Bot</button>
       </div>
 
       <div class="card">
-        <div class="row-between" style="margin-bottom: 10px;">
-          <h3 class="card-title" style="margin:0;">Active Plans</h3>
-          <button type="button" class="btn btn-ghost" style="padding: 6px 10px; font-size: 12px;" onclick="addNewPlan()">+ Add Plan</button>
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Pricing Plans</h2>
+            <p class="card-sub">Bot sirf Active plans aur prices hi customers ko batayega.</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="addNewPlan()">Add Plan</button>
         </div>
         <div id="plansEditor"></div>
+        <button type="button" class="btn btn-primary btn-block" onclick="saveBasicConfig()">Save All Plans Live</button>
       </div>
     </section>
 
-    <!-- TAB 5: SERVER, VERCEL / RENDER CHECK & WEBHOOK -->
+    <!-- TAB 5: SERVER & WEBHOOK -->
     <section id="tab-server" class="hidden">
       <div class="card">
-        <h2 class="card-title">Bot Server Connection (Vercel / Render URL)</h2>
-        <p class="card-sub">Apna live server link yahan daalein (jaise https://your-app.onrender.com ya Vercel URL). HopWeb app isi server se live requests fetch karega.</p>
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Live Server Connection</h2>
+            <p class="card-sub">Apna Render URL (e.g. https://ai-deva-bot.onrender.com) daalkar Connect karein.</p>
+          </div>
+        </div>
         <label class="field">
           <span>Server Base URL</span>
-          <input type="url" id="serverUrlInput" placeholder="https://your-bot-server.onrender.com" />
+          <input type="url" id="serverUrlInput" placeholder="https://ai-deva-bot.onrender.com" />
         </label>
-        <div class="btn-grid2">
-          <button type="button" class="btn btn-primary" onclick="saveServerUrl()">Connect &amp; Test</button>
+        <div class="grid-2">
+          <button type="button" class="btn btn-primary" onclick="saveServerUrl()">Connect &amp; Sync</button>
           <button type="button" class="btn btn-ghost" onclick="runFollowupsNow()">Send QR Follow-ups</button>
         </div>
       </div>
 
       <div class="card">
-        <h2 class="card-title">Live Server Health &amp; 24/7 Webhook</h2>
-        <div id="serverHealthBox" style="font-size: 13px; color: #334155; line-height: 1.6;">Checking...</div>
-        <div style="margin-top: 12px;">
+        <h2 class="card-title" style="margin-bottom: 10px;">Live Bot &amp; Server Health</h2>
+        <div id="serverHealthBox" style="font-size: 13px; color: var(--ink-2); line-height: 1.7;">Checking...</div>
+        <div style="margin-top: 14px;">
           <button type="button" class="btn btn-green btn-block" onclick="enableWebhookHere()">Enable 24/7 Webhook on This URL</button>
         </div>
-        <p style="font-size: 11px; color: var(--muted); margin: 10px 0 0; line-height: 1.45;">
-          <strong>Important:</strong> Agar aapne Vercel par deploy kiya hai, to upar Webhook ON karna zaroori hai — bina Webhook ke Vercel par background polling sleep ho jati hai. Sabse best 24/7 free hosting ke liye Render.com + UptimeRobot (/health) use karein.
-        </p>
       </div>
     </section>
   </main>
 
-  <nav class="bottom-nav">
+  <nav class="bottom-nav" aria-label="Admin sections">
     <button type="button" class="nav-btn active" onclick="switchTab('approvals', this)">
-      <span class="nav-ico">&#9989;</span>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
       <span>Requests</span>
-      <span class="nav-count hidden" id="navPendingBadge">0</span>
+      <span class="nav-badge hidden" id="navPendingBadge">0</span>
     </button>
-    <button type="button" class="nav-btn" onclick="switchTab('leads', this)">
-      <span class="nav-ico">&#128172;</span>
+    <button type="button" class="nav-btn" onclick="switchTab('chats', this)">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>Chats</span>
     </button>
-    <button type="button" class="nav-btn" onclick="switchTab('broadcast', this)">
-      <span class="nav-ico">&#128227;</span>
-      <span>Broadcast</span>
+    <button type="button" class="nav-btn" onclick="switchTab('train', this)">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+      <span>Train Bot</span>
     </button>
-    <button type="button" class="nav-btn" onclick="switchTab('settings', this)">
-      <span class="nav-ico">&#128179;</span>
-      <span>Plans/UPI</span>
+    <button type="button" class="nav-btn" onclick="switchTab('plans', this)">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" x2="22" y1="10" y2="10"/></svg>
+      <span>Plans/QR</span>
     </button>
     <button type="button" class="nav-btn" onclick="switchTab('server', this)">
-      <span class="nav-ico">&#9881;</span>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
       <span>Server</span>
     </button>
   </nav>
 
   <div id="imgModal" class="modal hidden" onclick="this.classList.add('hidden')">
-    <img id="modalImg" src="" alt="Screenshot Preview" />
+    <div class="modal-bar" onclick="event.stopPropagation()">
+      <span id="modalCaption">Payment Screenshot</span>
+      <button type="button" class="hdr-btn" onclick="document.getElementById('imgModal').classList.add('hidden')">Close</button>
+    </div>
+    <img id="modalImg" src="" alt="Full Payment Screenshot" onclick="event.stopPropagation()" />
   </div>
   <div id="toast" class="toast hidden"></div>
 
@@ -486,6 +807,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       payments: [],
       leads: [],
       broadcasts: [],
+      trainingLogs: [],
+      behaviorRules: null,
       config: null,
       status: null,
       health: null,
@@ -493,6 +816,10 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       leadFilter: 'telegram',
       selectedLeadId: null,
       bcImageDataUrl: '',
+      trainMode: 'auto',
+      trainAttach: null,
+      simSessionId: 'sim_admin_' + Date.now(),
+      simMessages: [],
       soundOn: true,
       knownPendingIds: new Set(),
       firstLoadDone: false
@@ -517,7 +844,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       el.textContent = msg;
       el.classList.remove('hidden');
       clearTimeout(window.__toastTimer);
-      window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+      window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3400);
     }
 
     function playAlertTone() {
@@ -543,7 +870,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     }
 
     async function api(path, opts) {
-      if (!SERVER_URL) throw new Error('Pehle Server tab me apna live Server URL save karein.');
+      if (!SERVER_URL) throw new Error('Pehle Server tab me apna Render URL save karein.');
       const res = await fetch(SERVER_URL + path, {
         ...(opts || {}),
         headers: {
@@ -553,37 +880,50 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       });
       const text = await res.text();
       let data = {};
-      try { data = JSON.parse(text); } catch (e) { throw new Error('Server ne valid JSON nahi diya (' + res.status + ').'); }
+      try { data = JSON.parse(text); } catch (e) { throw new Error('Invalid server response (' + res.status + ').'); }
       if (!res.ok) throw new Error(data.error || ('Request failed: ' + res.status));
       return data;
     }
 
     function switchTab(tab, btn) {
-      ['approvals', 'leads', 'broadcast', 'settings', 'server'].forEach(t => {
+      ['approvals', 'chats', 'train', 'plans', 'server'].forEach(t => {
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
       });
       document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
       if (btn) btn.classList.add('active');
     }
 
+    function switchChatSub(sub, btn) {
+      ['leads', 'sim', 'broadcast'].forEach(s => {
+        document.getElementById('chat-sub-' + s).classList.toggle('hidden', s !== sub);
+      });
+      btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
     function setPayFilter(f, btn) {
       state.payFilter = f;
-      btn.parentElement.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+      btn.parentElement.querySelectorAll('.seg-btn').forEach(p => p.classList.remove('active'));
       btn.classList.add('active');
       renderPayments();
     }
 
     function setLeadFilter(f, btn) {
       state.leadFilter = f;
-      btn.parentElement.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+      btn.parentElement.querySelectorAll('.seg-btn').forEach(p => p.classList.remove('active'));
       btn.classList.add('active');
       renderLeads();
     }
 
     function fmtTime(iso) {
       try {
-        return new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+        return new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
       } catch (e) { return ''; }
+    }
+
+    function fmtInr(v) {
+      if (v === null || v === undefined || isNaN(Number(v))) return '—';
+      return '₹' + Math.round(Number(v)).toLocaleString('en-IN');
     }
 
     function copyText(txt) {
@@ -591,7 +931,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       showToast('Copied: ' + txt);
     }
 
-    function zoomImage(url) {
+    function zoomImage(url, title) {
+      document.getElementById('modalCaption').textContent = title || 'Payment Screenshot';
       document.getElementById('modalImg').src = url;
       document.getElementById('imgModal').classList.remove('hidden');
     }
@@ -605,7 +946,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         if (res.request) {
           state.payments = state.payments.map(p => p.id === id ? res.request : p);
         }
-        showToast(decision === 'approved' ? 'Approved! App customer ko bhej diya gaya.' : 'Rejected! Customer ko bata diya gaya.');
+        showToast(decision === 'approved' ? 'Approved! App customer ko send ho gaya.' : 'Rejected! Customer ko dubara verify karne bola.');
         await refreshAll(false);
       } catch (err) {
         showToast(err.message);
@@ -616,22 +957,47 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const box = document.getElementById('paymentsList');
       const items = state.payments.filter(p => state.payFilter === 'all' || p.status === state.payFilter);
       if (!items.length) {
-        box.innerHTML = '<div class="card empty">Abhi is filter me koi payment request nahi hai.</div>';
+        box.innerHTML = '<div class="card empty">Is filter me abhi koi payment request nahi hai.</div>';
         return;
       }
       box.innerHTML = items.map(p => {
-        const badgeCls = p.status === 'approved' ? 'b-approved' : p.status === 'rejected' ? 'b-rejected' : 'b-pending';
+        const stCls = p.status === 'approved' ? 'st-approved' : p.status === 'rejected' ? 'st-rejected' : 'st-pending';
+        const stLbl = p.status === 'approved' ? 'Approved · App Sent' : p.status === 'rejected' ? 'Rejected' : 'Awaiting Approval';
         const shot = resolveMediaUrl(p.screenshotUrl);
         return '<div class="card">' +
           '<div class="row-between">' +
-            '<div><strong>' + esc(p.customerName) + '</strong> <span style="font-size:12px;color:#64748b">' + esc(p.customerHandle) + '</span>' +
-            '<div style="font-size:12px;color:#334155;margin-top:2px;">Plan: <b>' + esc(p.planTitle || 'Plan') + '</b> &middot; ' + esc(fmtTime(p.createdAt)) + '</div></div>' +
-            '<span class="badge ' + badgeCls + '">' + esc(p.status.toUpperCase()) + '</span>' +
+            '<div>' +
+              '<div style="font-size:15px;font-weight:700;color:var(--ink);">' + esc(p.customerName) + '</div>' +
+              '<div class="meta-line" style="margin-top:2px;">' +
+                '<span class="mono">' + esc(p.customerHandle) + '</span>' +
+                '<span>&middot;</span>' +
+                '<span>' + (p.channel === 'telegram' ? 'Live Telegram' : 'Test Chat') + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<span class="status-txt ' + stCls + '">' + esc(stLbl) + '</span>' +
           '</div>' +
-          (p.utrNumber ? '<div class="utr-box"><span>UTR: ' + esc(p.utrNumber) + '</span><button type="button" class="pill" onclick="copyText(' + esc(JSON.stringify(p.utrNumber)) + ')">Copy UTR</button></div>' : '') +
-          (shot ? '<img class="shot-img" src="' + esc(shot) + '" onclick="zoomImage(' + esc(JSON.stringify(shot)) + ')" alt="Screenshot" />' : '') +
+          '<div class="utr-bar">' +
+            '<div>' +
+              '<span class="data-cell-lbl">12-Digit UTR / Reference ID</span>' +
+              '<span class="utr-val mono">' + esc(p.utrNumber || 'Not Provided') + '</span>' +
+            '</div>' +
+            (p.utrNumber ? '<button type="button" class="btn btn-ghost btn-sm" onclick="copyText(' + esc(JSON.stringify(p.utrNumber)) + ')">Copy UTR</button>' : '') +
+          '</div>' +
+          '<div class="grid-4" style="margin-top:12px;">' +
+            '<div><span class="data-cell-lbl">Selected Plan</span><span class="data-cell-val">' + esc(p.planTitle || 'Plan') + '</span></div>' +
+            '<div><span class="data-cell-lbl">Plan Amount</span><span class="data-cell-val mono">' + esc(fmtInr(p.amountInr)) + '</span></div>' +
+            '<div><span class="data-cell-lbl">AI Read Amount</span><span class="data-cell-val mono">' + esc((p.aiDetectedAmount || '—') + (p.aiPaymentApp ? ' (' + p.aiPaymentApp + ')' : '')) + '</span></div>' +
+            '<div><span class="data-cell-lbl">Receipt Time</span><span class="data-cell-val mono">' + esc(p.aiPaymentDateTime || fmtTime(p.createdAt)) + '</span></div>' +
+          '</div>' +
+          '<div class="meta-line" style="margin-top:8px;"><span>Uploaded:</span><span class="mono">' + esc(fmtTime(p.createdAt)) + '</span><span>&middot;</span><span>' + esc(p.customerNote || '') + '</span></div>' +
+          (shot
+            ? '<div class="shot-wrap" onclick="zoomImage(' + esc(JSON.stringify(shot)) + ', ' + esc(JSON.stringify(p.customerName + ' — ' + (p.utrNumber || 'Receipt'))) + ')">' +
+                '<img class="shot-img" src="' + esc(shot) + '" alt="Payment Screenshot" />' +
+                '<span class="shot-zoom-tag">Tap to Zoom</span>' +
+              '</div>'
+            : '') +
           (p.status === 'pending'
-            ? '<div class="btn-grid2">' +
+            ? '<div class="grid-2" style="margin-top:12px;">' +
                 '<button type="button" class="btn btn-red" onclick="reviewPay(' + esc(JSON.stringify(p.id)) + ', &quot;rejected&quot;)">Reject</button>' +
                 '<button type="button" class="btn btn-green" onclick="reviewPay(' + esc(JSON.stringify(p.id)) + ', &quot;approved&quot;)">Approve &amp; Send App</button>' +
               '</div>'
@@ -654,17 +1020,18 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         return;
       }
       box.innerHTML = items.map(l => {
-        const chBadge = l.channel === 'telegram' ? '<span class="badge b-tg">Telegram</span>' : '<span class="badge b-sim">Test</span>';
-        const stBadge = l.isBlocked ? '<span class="badge b-rejected">Blocked</span>' : '<span class="badge b-sim">' + esc(l.status) + '</span>';
+        const chTxt = l.channel === 'telegram' ? '<span class="status-txt st-tg">Telegram</span>' : '<span class="status-txt" style="color:var(--muted);">Test</span>';
+        const stCls = l.isBlocked ? 'st-rejected' : l.status === 'approved' ? 'st-approved' : l.status === 'payment_pending' || l.status === 'ready_to_buy' ? 'st-pending' : '';
+        const stLbl = l.isBlocked ? 'Blocked' : l.status;
         return '<div class="card" style="cursor:pointer;" onclick="openLeadDetail(' + esc(JSON.stringify(l.id)) + ')">' +
           '<div class="row-between">' +
-            '<div><strong>' + esc(l.customerName) + '</strong> <span style="font-size:12px;color:#64748b">' + esc(l.customerHandle) + '</span></div>' +
-            '<div>' + chBadge + ' ' + stBadge + '</div>' +
+            '<div><strong style="font-size:14px;">' + esc(l.customerName) + '</strong> <span class="mono" style="font-size:12px;color:var(--muted);">' + esc(l.customerHandle) + '</span></div>' +
+            '<div class="meta-line">' + chTxt + '<span>&middot;</span><span class="status-txt ' + stCls + '">' + esc(stLbl) + '</span></div>' +
           '</div>' +
-          '<div style="font-size:12px;color:#0f172a;margin-top:6px;">' + esc(l.lastMessage) + '</div>' +
-          '<div class="row-between" style="margin-top:6px;font-size:11px;color:#64748b;">' +
-            '<span>Plan: <b>' + esc(l.interestedPlan || 'Chatting') + '</b></span>' +
-            '<span>' + esc(String(l.messageCount || 1)) + ' msgs &middot; ' + esc(fmtTime(l.updatedAt)) + '</span>' +
+          '<div style="font-size:13px;color:var(--ink-2);margin-top:6px;">' + esc(l.lastMessage) + '</div>' +
+          '<div class="row-between" style="margin-top:8px;font-size:11px;color:var(--muted);">' +
+            '<span>Plan: <strong style="color:var(--ink);">' + esc(l.interestedPlan || 'General Chat') + '</strong></span>' +
+            '<span class="mono">' + esc(String(l.messageCount || 1)) + ' msgs &middot; ' + esc(fmtTime(l.updatedAt)) + '</span>' +
           '</div>' +
         '</div>';
       }).join('');
@@ -688,23 +1055,23 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const turns = Array.isArray(lead.transcript) ? lead.transcript : [];
       const quickTemplates = [
         'Bhai scanner par payment karke screenshot aur 12-digit UTR bhej do, turant app de dunga.',
-        'Aaj special discount active hai, jaldi plan confirm kar lo bhai.',
+        'Aaj special offer active hai, jaldi plan confirm kar lo bhai.',
         'Bhai payment verify ho gayi hai, app check kar lo!'
       ];
       card.className = 'card';
       card.innerHTML =
         '<div class="row-between">' +
-          '<div><h3 class="card-title" style="margin:0;">' + esc(lead.customerName) + '</h3>' +
-          '<div style="font-size:12px;color:#64748b;">' + esc(lead.customerHandle) + ' &middot; ' + esc(lead.interestedPlan || 'General') + '</div></div>' +
-          '<button type="button" class="btn ' + (lead.isBlocked ? 'btn-green' : 'btn-red') + '" style="padding:7px 11px;font-size:12px;" onclick="toggleBlockLead(' + esc(JSON.stringify(lead.id)) + ', ' + (!lead.isBlocked) + ')">' + (lead.isBlocked ? 'Unblock' : 'Block User') + '</button>' +
+          '<div><h3 class="card-title">' + esc(lead.customerName) + '</h3>' +
+          '<div class="meta-line">' + esc(lead.customerHandle) + '<span>&middot;</span><span>' + esc(lead.interestedPlan || 'General') + '</span></div></div>' +
+          '<button type="button" class="btn btn-sm ' + (lead.isBlocked ? 'btn-green' : 'btn-red') + '" onclick="toggleBlockLead(' + esc(JSON.stringify(lead.id)) + ', ' + (!lead.isBlocked) + ')">' + (lead.isBlocked ? 'Unblock User' : 'Block User') + '</button>' +
         '</div>' +
         '<div class="chat-box">' +
           (turns.length
-            ? turns.map(t => '<div class="turn ' + (t.role === 'customer' ? 'turn-c' : 'turn-b') + '"><b>' + (t.role === 'customer' ? 'Customer: ' : 'Bot: ') + '</b>' + esc(t.voiceTranscript || t.text) + '</div>').join('')
-            : '<div style="font-size:12px;color:#64748b;">Last msg: ' + esc(lead.lastMessage) + '</div>') +
+            ? turns.map(t => '<div class="turn ' + (t.role === 'customer' ? 'turn-c' : 'turn-b') + '"><span class="turn-role">' + (t.role === 'customer' ? 'CUSTOMER' : 'AI SELLER') + '</span>' + esc(t.voiceTranscript || t.text) + '</div>').join('')
+            : '<div style="font-size:12px;color:var(--muted);">Last message: ' + esc(lead.lastMessage) + '</div>') +
         '</div>' +
-        '<div class="quick-chips">' +
-          quickTemplates.map((tpl, idx) => '<button type="button" class="chip" onclick="useQuickReply(' + idx + ')">Quick Msg ' + (idx + 1) + '</button>').join('') +
+        '<div class="quick-row">' +
+          quickTemplates.map((tpl, idx) => '<button type="button" class="chip-btn" onclick="useQuickReply(' + idx + ')">Quick Msg ' + (idx + 1) + '</button>').join('') +
         '</div>' +
         '<div style="display:flex;gap:8px;">' +
           '<input type="text" id="directReplyInput" placeholder="Telegram par seedha reply bhejein..." />' +
@@ -750,6 +1117,62 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       } catch (err) { showToast(err.message); }
     }
 
+    function renderSimFeed() {
+      const box = document.getElementById('simFeed');
+      if (!state.simMessages.length) {
+        box.innerHTML = '<div class="empty">Bot test karne ke liye neeche koi customer message bhejein (jaise "Plans batao").</div>';
+        return;
+      }
+      box.innerHTML = state.simMessages.map(m =>
+        '<div class="sim-msg ' + (m.role === 'customer' ? 'sim-c' : 'sim-b') + '">' +
+          '<span class="turn-role">' + (m.role === 'customer' ? 'CUSTOMER' : 'BOT REPLY') + '</span>' +
+          '<div style="white-space:pre-wrap;">' + esc(m.text) + '</div>' +
+          (m.sendScanner ? '<div style="margin-top:6px;font-size:11px;color:var(--green);font-weight:700;">QR Scanner + Pay Now Button Sent (' + esc(m.selectedPlan || 'Plan') + ')</div>' : '') +
+        '</div>'
+      ).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function resetSimChat() {
+      state.simSessionId = 'sim_admin_' + Date.now();
+      state.simMessages = [];
+      renderSimFeed();
+    }
+
+    async function sendSimTest() {
+      const inp = document.getElementById('simInput');
+      const msg = (inp.value || '').trim();
+      if (!msg) return;
+      const btn = document.getElementById('simSendBtn');
+      btn.disabled = true;
+      state.simMessages.push({ role: 'customer', text: msg });
+      inp.value = '';
+      renderSimFeed();
+      try {
+        const res = await api('/api/bot/simulate', {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: state.simSessionId,
+            customerName: 'Admin Test',
+            message: msg,
+            history: state.simMessages.slice(-10).map(x => ({ role: x.role, text: x.text }))
+          })
+        });
+        const reply = (res.botTurn && res.botTurn.text) || res.reply || 'No reply';
+        state.simMessages.push({
+          role: 'bot',
+          text: reply,
+          sendScanner: Boolean(res.sendScanner),
+          selectedPlan: res.selectedPlan || ''
+        });
+        renderSimFeed();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     function readBcImage(input) {
       const f = input.files && input.files[0];
       if (!f) { state.bcImageDataUrl = ''; return; }
@@ -764,7 +1187,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const linkLabel = (document.getElementById('bcLinkLabel').value || '').trim();
       const linkUrl = (document.getElementById('bcLinkUrl').value || '').trim();
       if (!text && !state.bcImageDataUrl) {
-        showToast('Broadcast text ya image daalein.');
+        showToast('Broadcast text ya photo daalein.');
         return;
       }
       try {
@@ -780,13 +1203,214 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     function renderBroadcasts() {
       const box = document.getElementById('bcHistory');
       if (!state.broadcasts.length) { box.innerHTML = ''; return; }
-      box.innerHTML = '<div class="card"><h3 class="card-title">Recent Broadcasts</h3>' +
-        state.broadcasts.slice(0, 5).map(b =>
+      box.innerHTML = '<div class="card"><h3 class="card-title" style="margin-bottom:8px;">Recent Broadcasts</h3>' +
+        state.broadcasts.slice(0, 6).map(b =>
           '<div style="padding:8px 0;border-top:1px solid var(--border);font-size:12px;">' +
-            '<b>' + esc(b.audience.toUpperCase()) + '</b> &middot; Sent: ' + esc(String(b.sentCount)) + '/' + esc(String(b.totalTargets)) +
-            '<div style="color:#475569;margin-top:2px;">' + esc((b.text || '').slice(0, 120)) + '</div>' +
+            '<strong>' + esc(b.audience.toUpperCase()) + '</strong> &middot; <span class="mono">Sent: ' + esc(String(b.sentCount)) + '/' + esc(String(b.totalTargets)) + '</span>' +
+            '<div style="color:var(--muted);margin-top:3px;">' + esc((b.text || '').slice(0, 120)) + '</div>' +
           '</div>'
         ).join('') + '</div>';
+    }
+
+    function setTrainMode(m, btn) {
+      state.trainMode = m;
+      btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function fillTrainPrompt(txt) {
+      document.getElementById('trainMsgInput').value = txt;
+    }
+
+    function onTrainFile(input, kind) {
+      const f = input.files && input.files[0];
+      input.value = '';
+      if (!f) return;
+      const maxMb = kind === 'video' ? 18 : kind === 'audio' ? 12 : 6;
+      if (f.size > maxMb * 1024 * 1024) {
+        showToast('File ' + maxMb + 'MB se chhoti honi chahiye.');
+        return;
+      }
+      const r = new FileReader();
+      r.onload = () => {
+        if (typeof r.result === 'string') {
+          state.trainAttach = { kind, name: f.name, dataUrl: r.result };
+          renderTrainAttachment();
+        }
+      };
+      r.readAsDataURL(f);
+    }
+
+    function clearTrainAttachment() {
+      state.trainAttach = null;
+      renderTrainAttachment();
+    }
+
+    function renderTrainAttachment() {
+      const box = document.getElementById('trainAttachPreview');
+      if (!state.trainAttach) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+      }
+      box.classList.remove('hidden');
+      box.innerHTML = '<div class="attach-note"><span>Attached ' + esc(state.trainAttach.kind.toUpperCase()) + ': <strong>' + esc(state.trainAttach.name) + '</strong></span><button type="button" class="hdr-btn" onclick="clearTrainAttachment()">Remove</button></div>';
+    }
+
+    async function submitAiTrain() {
+      const msg = (document.getElementById('trainMsgInput').value || '').trim();
+      if (!msg && !state.trainAttach) {
+        showToast('Instruction likho ya Video / Photo / Audio attach karo.');
+        return;
+      }
+      const btn = document.getElementById('trainSendBtn');
+      btn.disabled = true;
+      btn.textContent = 'Training...';
+      try {
+        const body = {
+          message: msg,
+          mode: state.trainMode,
+          currentConfig: state.config
+        };
+        if (state.trainAttach) {
+          if (state.trainAttach.kind === 'image') body.imageDataUrl = state.trainAttach.dataUrl;
+          if (state.trainAttach.kind === 'video') body.videoDataUrl = state.trainAttach.dataUrl;
+          if (state.trainAttach.kind === 'audio') body.audioDataUrl = state.trainAttach.dataUrl;
+        }
+        const res = await api('/api/bot/train/ai', {
+          method: 'POST',
+          body: JSON.stringify(body)
+        });
+        document.getElementById('trainMsgInput').value = '';
+        clearTrainAttachment();
+        const rbox = document.getElementById('trainReplyBox');
+        rbox.classList.remove('hidden');
+        const changes = Array.isArray(res.changesSummary) ? res.changesSummary : [];
+        rbox.innerHTML = '<div style="margin-top:10px;padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-strong);font-size:13px;">' +
+          '<div style="color:var(--green);font-weight:700;margin-bottom:4px;">Live Bot Updated</div>' +
+          '<div style="color:var(--ink);">' + esc(res.assistantReply || 'Changes applied.') + '</div>' +
+          (changes.length ? '<ul style="margin:8px 0 0;padding-left:18px;color:var(--muted);font-size:12px;">' + changes.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>' : '') +
+        '</div>';
+        showToast('AI training live bot me apply ho gayi!');
+        await refreshAll(false);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Apply Live';
+      }
+    }
+
+    function renderBehaviorForm() {
+      const r = state.behaviorRules || {};
+      const switches = [
+        ['singlePendingRequestOnly', '1-Pending Request Lock', 'Ek request pending hone par duplicate request allow na kare'],
+        ['requireUtrWithScreenshot', 'Require 12-Digit UTR', 'Screenshot ke saath UTR lena compulsory rakhe'],
+        ['autoReadScreenshotUtr', 'Auto-Read Screenshot UTR', 'AI screenshot me se UTR aur amount khud read kare'],
+        ['trackApprovedCustomers', 'Track Approved Buyers', 'App milne ke baad customer ko dobara QR na bheje'],
+        ['antiTimepassGuard', 'Anti-Timepass Guard', 'Faltu troll/spam users ko 2h limit lagaye'],
+        ['qrFollowUpEnabled', 'Auto 30m QR Follow-up', 'QR bhejne ke 30 min baad reminder bheje']
+      ];
+      document.getElementById('behaviorSwitches').innerHTML = switches.map(s =>
+        '<div class="toggle-row">' +
+          '<div><div style="font-size:13px;font-weight:600;color:var(--ink);">' + esc(s[1]) + '</div><div style="font-size:11px;color:var(--muted);">' + esc(s[2]) + '</div></div>' +
+          '<input type="checkbox" style="width:20px;height:20px;accent-color:var(--accent);" ' + (r[s[0]] ? 'checked' : '') + ' onchange="toggleBehaviorKey(&quot;' + s[0] + '&quot;, this.checked)" />' +
+        '</div>'
+      ).join('');
+      document.getElementById('ruleHostingGuide').value = r.postApprovalHostingGuide || '';
+      document.getElementById('ruleLicenseGuide').value = r.postApprovalLicenseKeyGuide || '';
+    }
+
+    function toggleBehaviorKey(k, val) {
+      if (!state.behaviorRules) state.behaviorRules = {};
+      state.behaviorRules[k] = val;
+    }
+
+    async function saveBehaviorRules() {
+      if (!state.behaviorRules) return;
+      state.behaviorRules.postApprovalHostingGuide = document.getElementById('ruleHostingGuide').value.trim();
+      state.behaviorRules.postApprovalLicenseKeyGuide = document.getElementById('ruleLicenseGuide').value.trim();
+      try {
+        const res = await api('/api/bot/behavior', {
+          method: 'POST',
+          body: JSON.stringify(state.behaviorRules)
+        });
+        if (res.rules) state.behaviorRules = res.rules;
+        showToast('Automation rules live bot par save ho gaye!');
+      } catch (err) { showToast(err.message); }
+    }
+
+    function renderDoubts() {
+      const box = document.getElementById('doubtsList');
+      const doubts = (state.config && state.config.doubts) || [];
+      if (!doubts.length) {
+        box.innerHTML = '<div class="empty">Abhi koi saved Q&amp;A nahi hai.</div>';
+        return;
+      }
+      box.innerHTML = doubts.map((d, idx) =>
+        '<div style="padding:10px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:var(--surface-2);">' +
+          '<div class="row-between">' +
+            '<strong style="font-size:13px;color:var(--ink);">' + esc(d.question) + '</strong>' +
+            '<button type="button" class="btn btn-red btn-sm" onclick="removeDoubt(' + idx + ')">Delete</button>' +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--ink-2);margin-top:4px;line-height:1.45;">' + esc(d.answer) + '</div>' +
+        '</div>'
+      ).join('');
+    }
+
+    async function addDoubtItem() {
+      if (!state.config) return;
+      const q = (document.getElementById('newDoubtQ').value || '').trim();
+      const a = (document.getElementById('newDoubtA').value || '').trim();
+      if (!q || !a) { showToast('Sawal aur Jawab dono likho.'); return; }
+      state.config.doubts.unshift({ id: 'doubt_' + Date.now(), category: 'trust', question: q, answer: a, active: true });
+      document.getElementById('newDoubtQ').value = '';
+      document.getElementById('newDoubtA').value = '';
+      await saveBasicConfig();
+    }
+
+    async function removeDoubt(idx) {
+      if (!state.config) return;
+      state.config.doubts.splice(idx, 1);
+      await saveBasicConfig();
+    }
+
+    function renderTrainLogs() {
+      const box = document.getElementById('trainLogsList');
+      if (!state.trainingLogs.length) {
+        box.innerHTML = '<div class="empty">Abhi koi training log nahi hai.</div>';
+        return;
+      }
+      box.innerHTML = state.trainingLogs.slice(0, 10).map(l =>
+        '<div style="padding:9px 0;border-top:1px solid var(--border);font-size:12px;">' +
+          '<div class="row-between"><strong style="color:var(--ink);">' + esc(l.source) + '</strong><span class="mono" style="color:var(--muted);">' + esc(fmtTime(l.createdAt)) + '</span></div>' +
+          '<div style="color:var(--ink-2);margin-top:3px;">' + esc(l.summary || l.learnedStyle || '') + '</div>' +
+        '</div>'
+      ).join('');
+    }
+
+    function uploadScannerFile(input) {
+      const f = input.files && input.files[0];
+      input.value = '';
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = async () => {
+        if (typeof r.result !== 'string') return;
+        try {
+          await api('/api/bot/scanner', { method: 'POST', body: JSON.stringify({ dataUrl: r.result }) });
+          document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
+          showToast('Custom QR Scanner uploaded & live!');
+        } catch (err) { showToast(err.message); }
+      };
+      r.readAsDataURL(f);
+    }
+
+    async function resetScannerImage() {
+      try {
+        await api('/api/bot/scanner', { method: 'DELETE' });
+        document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
+        showToast('QR Scanner reset to default UPI.');
+      } catch (err) { showToast(err.message); }
     }
 
     function populateConfigForm() {
@@ -794,27 +1418,35 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const p = state.config.profile || {};
       document.getElementById('hdrTitle').textContent = (p.botName || 'PredictorBot') + ' Admin';
       document.getElementById('cfgBotName').value = p.botName || '';
+      document.getElementById('cfgLang').value = p.replyLanguage || 'hinglish';
+      document.getElementById('cfgProductName').value = p.productName || '';
       document.getElementById('cfgUpiId').value = p.upiId || '';
       document.getElementById('cfgAppUrl').value = p.appDownloadUrl || '';
       document.getElementById('cfgAppMsg').value = p.appDeliveryMessage || '';
       document.getElementById('cfgOwnerHandle').value = p.ownerTelegramHandle || '';
       document.getElementById('cfgDiscount').value = p.discountPolicy || '';
+      document.getElementById('cfgNotes').value = p.trainingNotes || '';
+      document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
       renderPlansEditor();
+      renderDoubts();
     }
 
     function renderPlansEditor() {
       const box = document.getElementById('plansEditor');
       const plans = (state.config && state.config.plans) || [];
       box.innerHTML = plans.map((pl, idx) =>
-        '<div style="padding:10px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:#f8fafc;">' +
-          '<div class="btn-grid2" style="margin:0 0 6px;">' +
+        '<div style="padding:12px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:var(--surface-2);">' +
+          '<div class="grid-2" style="margin-bottom:8px;">' +
             '<input type="text" value="' + esc(pl.title) + '" onchange="updatePlanField(' + idx + ', &quot;title&quot;, this.value)" placeholder="Plan Title" />' +
-            '<input type="number" value="' + esc(String(pl.priceInr)) + '" onchange="updatePlanField(' + idx + ', &quot;priceInr&quot;, Number(this.value))" placeholder="Price ₹" />' +
+            '<input type="number" class="mono" value="' + esc(String(pl.priceInr)) + '" onchange="updatePlanField(' + idx + ', &quot;priceInr&quot;, Number(this.value))" placeholder="Price INR" />' +
+          '</div>' +
+          '<div class="grid-2" style="margin-bottom:8px;">' +
+            '<input type="text" value="' + esc(pl.duration) + '" onchange="updatePlanField(' + idx + ', &quot;duration&quot;, this.value)" placeholder="Duration" />' +
+            '<input type="text" value="' + esc(pl.targetAudience || '') + '" onchange="updatePlanField(' + idx + ', &quot;targetAudience&quot;, this.value)" placeholder="Target Audience" />' +
           '</div>' +
           '<div class="row-between">' +
-            '<input type="text" style="width:55%;" value="' + esc(pl.duration) + '" onchange="updatePlanField(' + idx + ', &quot;duration&quot;, this.value)" placeholder="Duration" />' +
-            '<label style="font-size:12px;font-weight:600;"><input type="checkbox" ' + (pl.active ? 'checked' : '') + ' onchange="updatePlanField(' + idx + ', &quot;active&quot;, this.checked)" /> Active</label>' +
-            '<button type="button" class="pill" style="color:#dc2626;" onclick="removePlan(' + idx + ')">Del</button>' +
+            '<label style="font-size:12px;font-weight:600;color:var(--ink-2);display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);" ' + (pl.active ? 'checked' : '') + ' onchange="updatePlanField(' + idx + ', &quot;active&quot;, this.checked)" /> Active Plan</label>' +
+            '<button type="button" class="btn btn-red btn-sm" onclick="removePlan(' + idx + ')">Remove</button>' +
           '</div>' +
         '</div>'
       ).join('');
@@ -833,7 +1465,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         targetAudience: 'All Users',
         duration: '30 Days',
         priceInr: 499,
-        features: ['Full Access'],
+        features: ['Full Predictor Access'],
         highlighted: false,
         active: true,
         sortOrder: state.config.plans.length + 1
@@ -850,14 +1482,17 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     async function saveBasicConfig() {
       if (!state.config) return;
       state.config.profile.botName = document.getElementById('cfgBotName').value.trim() || state.config.profile.botName;
+      state.config.profile.replyLanguage = document.getElementById('cfgLang').value;
+      state.config.profile.productName = document.getElementById('cfgProductName').value.trim() || state.config.profile.productName;
       state.config.profile.upiId = document.getElementById('cfgUpiId').value.trim();
       state.config.profile.appDownloadUrl = document.getElementById('cfgAppUrl').value.trim();
       state.config.profile.appDeliveryMessage = document.getElementById('cfgAppMsg').value.trim();
       state.config.profile.ownerTelegramHandle = document.getElementById('cfgOwnerHandle').value.trim();
       state.config.profile.discountPolicy = document.getElementById('cfgDiscount').value.trim();
+      state.config.profile.trainingNotes = document.getElementById('cfgNotes').value.trim();
       try {
         await api('/api/bot/config', { method: 'POST', body: JSON.stringify(state.config) });
-        showToast('Settings & Plans live bot par sync ho gaye!');
+        showToast('Settings, Plans & Doubts live bot par sync ho gaye!');
         await refreshAll(false);
       } catch (err) { showToast(err.message); }
     }
@@ -898,19 +1533,20 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const dot = document.getElementById('connDot');
       const connText = document.getElementById('connText');
       if (!state.health || !state.status) {
-        dot.className = 'status-dot offline';
-        connText.textContent = 'Server Offline / URL Check Karein';
-        box.innerHTML = '<span style="color:var(--red);font-weight:700;">Server connect nahi ho raha.</span> Upar sahi URL daalkar Connect dabayein.';
+        dot.className = 'conn-dot offline';
+        connText.textContent = 'Offline / Check Server URL';
+        box.innerHTML = '<span style="color:var(--red);font-weight:700;">Server connect nahi ho raha.</span> Upar sahi Render URL daalkar Connect dabayein.';
         return;
       }
-      dot.className = 'status-dot online';
-      connText.textContent = (state.status.connected ? (state.status.botUsername || 'Bot Live') : 'Connected') + ' · ' + (state.status.webhookEnabled ? 'Webhook 24/7' : 'Polling');
+      dot.className = 'conn-dot online';
+      connText.textContent = (state.status.connected ? (state.status.botUsername || 'Bot Live') : 'Connected') + ' · ' + (state.status.webhookEnabled ? 'Webhook 24/7' : 'Live Polling');
       box.innerHTML =
-        '<div>Server: <b style="color:var(--green)">ONLINE</b> (Uptime: ' + esc(String(state.health.uptimeSeconds || 0)) + 's)</div>' +
-        '<div>Telegram Bot: <b>' + esc(state.status.connected ? (state.status.botUsername || 'Connected') : 'Not Connected') + '</b></div>' +
-        '<div>Mode: <b>' + (state.status.webhookEnabled ? '24/7 Auto-Wakeup Webhook' : 'Live Polling') + '</b></div>' +
-        '<div>Messages Handled: <b>' + esc(String(state.status.handledTelegramMessages || 0)) + '</b></div>' +
-        (state.status.webhookUrl ? '<div style="font-size:11px;color:#64748b;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
+        '<div>Server Status: <strong style="color:var(--green)">ONLINE</strong> &middot; <span class="mono">Uptime ' + esc(String(state.health.uptimeSeconds || 0)) + 's</span></div>' +
+        '<div>Telegram Bot: <strong>' + esc(state.status.connected ? (state.status.botUsername || 'Connected') : 'Not Connected') + '</strong></div>' +
+        '<div>Delivery Mode: <strong>' + (state.status.webhookEnabled ? '24/7 Auto-Wakeup Webhook' : 'Live Polling') + '</strong></div>' +
+        '<div>Handled Messages: <strong class="mono">' + esc(String(state.status.handledTelegramMessages || 0)) + '</strong></div>' +
+        (state.status.lastError ? '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--red-dim);color:#fca5a5;font-size:12px;">Notice: ' + esc(state.status.lastError) + '</div>' : '') +
+        (state.status.webhookUrl ? '<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
     }
 
     function updateKpis() {
@@ -932,7 +1568,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         const hasNewPending = pending.some(p => !state.knownPendingIds.has(p.id));
         if (hasNewPending) {
           playAlertTone();
-          showToast('Nayi Payment Approval Request aayi hai!');
+          showToast('New Payment Approval Request received!');
         }
       }
       state.knownPendingIds = new Set(pending.map(p => p.id));
@@ -941,19 +1577,26 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
     async function refreshAll(showConfirmToast) {
       try {
-        const [health, status, pays, leads, bcs, cfg] = await Promise.all([
+        const [health, status, pays, leads, bcs, cfg, logsResp, behResp] = await Promise.all([
           api('/health'),
           api('/api/bot/status'),
           api('/api/bot/payments'),
           api('/api/bot/leads'),
           api('/api/bot/broadcasts'),
-          state.config ? Promise.resolve(null) : api('/api/bot/config')
+          api('/api/bot/config'),
+          api('/api/bot/training-logs'),
+          api('/api/bot/behavior')
         ]);
         state.health = health;
         state.status = status;
         state.payments = pays.payments || [];
         state.leads = leads.leads || [];
         state.broadcasts = bcs.broadcasts || [];
+        state.trainingLogs = logsResp.logs || [];
+        if (behResp && behResp.rules) {
+          state.behaviorRules = behResp.rules;
+          renderBehaviorForm();
+        }
         if (cfg && cfg.profile) {
           state.config = cfg;
           populateConfigForm();
@@ -962,8 +1605,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         renderPayments();
         renderLeads();
         renderBroadcasts();
+        renderTrainLogs();
         renderServerHealth();
-        if (showConfirmToast) showToast('Live data refreshed!');
+        if (showConfirmToast) showToast('Synced with live bot server.');
       } catch (err) {
         state.health = null;
         renderServerHealth();
@@ -972,9 +1616,30 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     }
 
     document.getElementById('serverUrlInput').value = SERVER_URL || '';
+    renderSimFeed();
     refreshAll(false);
-    setInterval(() => refreshAll(false), 10000);
+    setInterval(() => refreshAll(false), 12000);
   </script>
+</body>
+</html>`;
+}
+
+export function generateHopWebLauncherHtml(renderUrl = 'https://ai-deva-bot.onrender.com'): string {
+  const cleanUrl = (renderUrl || 'https://ai-deva-bot.onrender.com').trim().replace(/\/+$/, '');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Admin Panel Launcher</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: #080c14; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
+    iframe { width: 100%; height: 100%; border: none; display: block; }
+  </style>
+</head>
+<body>
+  <iframe src="${cleanUrl}" allow="microphone; camera; clipboard-write; clipboard-read" allowfullscreen></iframe>
 </body>
 </html>`;
 }

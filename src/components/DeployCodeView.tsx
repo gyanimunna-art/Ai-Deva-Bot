@@ -10,7 +10,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { generateAdminPanelHtml } from '../lib/adminHtmlGenerator.ts';
+import { generateAdminPanelHtml, generateHopWebLauncherHtml } from '../lib/adminHtmlGenerator.ts';
 import { generateNodeBotCode, generatePythonBotCode } from '../lib/codeGenerator.ts';
 import type { BotConfigPayload, LiveBotStatus } from '../types/bot.ts';
 
@@ -21,7 +21,7 @@ interface DeployCodeViewProps {
   onNotify?: (msg: string) => void;
 }
 
-type CodeLang = 'python' | 'nodejs' | 'admin_html';
+type CodeLang = 'python' | 'nodejs' | 'admin_html' | 'hopweb_launcher';
 
 export function DeployCodeView({
   config,
@@ -37,11 +37,17 @@ export function DeployCodeView({
   const detectedOrigin =
     typeof window !== 'undefined' ? window.location.origin : '';
   const isPreviewUrl = /ais-dev-/i.test(detectedOrigin);
-  const [customBaseUrl, setCustomBaseUrl] = useState(isPreviewUrl ? '' : detectedOrigin);
+  const [customBaseUrl, setCustomBaseUrl] = useState(
+    isPreviewUrl ? 'https://ai-deva-bot.onrender.com' : detectedOrigin,
+  );
 
   const code = useMemo(() => {
+    const targetUrl = (customBaseUrl || detectedOrigin || 'https://ai-deva-bot.onrender.com').trim();
+    if (lang === 'hopweb_launcher') {
+      return generateHopWebLauncherHtml(targetUrl);
+    }
     if (lang === 'admin_html') {
-      return generateAdminPanelHtml((customBaseUrl || detectedOrigin).trim());
+      return generateAdminPanelHtml(targetUrl);
     }
     return lang === 'python'
       ? generatePythonBotCode(config)
@@ -49,11 +55,13 @@ export function DeployCodeView({
   }, [config, customBaseUrl, detectedOrigin, lang]);
 
   const filename =
-    lang === 'admin_html'
-      ? 'admin_panel.html'
-      : lang === 'python'
-        ? 'predictor_bot.py'
-        : 'predictor_bot.mjs';
+    lang === 'hopweb_launcher'
+      ? 'hopweb_launcher.html'
+      : lang === 'admin_html'
+        ? 'admin_panel.html'
+        : lang === 'python'
+          ? 'predictor_bot.py'
+          : 'predictor_bot.mjs';
 
   async function handleCopy() {
     try {
@@ -290,7 +298,18 @@ export function DeployCodeView({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Admin APK (HTML)
+                Admin APK (Full HTML)
+              </button>
+              <button
+                type="button"
+                onClick={() => setLang('hopweb_launcher')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  lang === 'hopweb_launcher'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                HopWeb WebView (14 Lines)
               </button>
               <button
                 type="button"
@@ -340,7 +359,11 @@ export function DeployCodeView({
           <Terminal className="w-4 h-4 text-slate-500 shrink-0" />
           {lang === 'admin_html' ? (
             <span>
-              <strong>HopWeb APK Setup:</strong> Is single HTML file ko HopWeb me paste/import karke seedha Android App banayein — app kholte hi Server tab me apna Render/Vercel URL save karein.
+              <strong>HopWeb Full Admin APK:</strong> Zero-emoji dark fintech UI + Payment Screenshots Zoom + UTR + Chats + Train Bot (Video/Photo/Audio) + Plans/QR. HopWeb me paste karke APK banayein.
+            </span>
+          ) : lang === 'hopweb_launcher' ? (
+            <span>
+              <strong>Instant Full-Studio APK:</strong> Is 14-line HTML ko HopWeb me daloge to APK kholte hi aapka poora live Render Admin Dashboard seedha full-screen khul jayega.
             </span>
           ) : (
             <>

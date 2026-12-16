@@ -356,6 +356,17 @@ function isQuotaOrRateLimitError(err: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|Rate limit|quota/i.test(msg);
 }
 
+function isAuthOrConfigError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /API_KEY_INVALID|PERMISSION_DENIED|invalid api key|unauthorized|GEMINI_API_KEY is not configured|\b401\b|\b403\b/i.test(
+    msg,
+  );
+}
+
+function isFatalAiConfigOrQuotaError(err: unknown): boolean {
+  return isQuotaOrRateLimitError(err) || isAuthOrConfigError(err);
+}
+
 function getAiClient(): GoogleGenAI {
   if (!aiClient) {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -438,16 +449,23 @@ async function createInteractionWithFailover(
           ? { generation_config: { thinking_level: 'low' as const } }
           : {}),
       } as InteractionCreateParams;
+      // Disable SDK internal 32s retry loop so 429/timeout fails over or surfaces immediately (<1s)
       const result = (await withTimeout(
-        ai.interactions.create(requestPayload, { timeout_ms: attemptTimeoutMs }),
+        ai.interactions.create(requestPayload, {
+          timeout_ms: attemptTimeoutMs,
+          retries: { strategy: 'none' },
+        }),
         attemptTimeoutMs + 500,
         `${label} (${model})`,
       )) as { output_text?: string };
       return result;
     } catch (err) {
       lastErr = err;
+      if (isAuthOrConfigError(err)) {
+        break;
+      }
       if (model === 'gemini-4-hydrogen' && isHydrogenBypassError(err)) {
-        const cooldownMs = isQuotaOrRateLimitError(err) ? 60 * 60 * 1000 : 10 * 60 * 1000;
+        const cooldownMs = isQuotaOrRateLimitError(err) ? 15 * 60 * 1000 : 10 * 60 * 1000;
         hydrogenCooldownUntil = Date.now() + cooldownMs;
       }
       if (!hasBackup) {
@@ -520,14 +538,15 @@ export async function transcribeAudioBase64(
           ],
           store: false,
         },
-        { timeout_ms: 12000 },
+        { timeout_ms: 12000, retries: { strategy: 'none' } },
       ),
       12500,
       'Audio transcription',
     );
     const out = (interaction.output_text ?? '').trim();
     if (out) return out;
-  } catch {
+  } catch (err) {
+    if (isAuthOrConfigError(err)) throw err;
     // Smoothly fall back to multimodal Interactions failover below
   }
 
@@ -1896,7 +1915,11 @@ export async function generateHumanBotReply(params: {
         };
       }
     }
-  } catch {
+  } catch (err) {
+    // Do NOT waste time calling plain-text fallback when API quota/key is exhausted
+    if (isFatalAiConfigOrQuotaError(err)) {
+      throw err;
+    }
     // Retry cleanly with plain-text Interactions failover below
   }
 
@@ -2739,9 +2762,56 @@ let pollingStarted = false;
 let pollingAbortFlag = false;
 let lastUpdateId = 0;
 let followUpSchedulerStarted = false;
+let lastQuotaAlertAt = 0;
 
 function getWebhookSecretToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex').slice(0, 32);
+}
+
+async function handleTelegramUpdateError(
+  token: string,
+  chatId: number,
+  hasMessage: boolean,
+  err: unknown,
+  sourceLabel: string,
+) {
+  const errMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  console.error(`${sourceLabel}:`, errMsg);
+  telegramStatus.lastError = errMsg.slice(0, 300);
+
+  const isQuota = isQuotaOrRateLimitError(err);
+  const isAuth = isAuthOrConfigError(err);
+
+  if (isQuota || isAuth) {
+    const ownerChatIdRaw = process.env.OWNER_TELEGRAM_CHAT_ID?.trim();
+    const ownerChatId = ownerChatIdRaw ? Number(ownerChatIdRaw) : 0;
+    const nowMs = Date.now();
+    if (ownerChatId && nowMs - lastQuotaAlertAt > 15 * 60 * 1000) {
+      lastQuotaAlertAt = nowMs;
+      const alertText = isAuth
+        ? `[Admin Alert] GEMINI_API_KEY invalid ya missing hai. Render -> Environment (aur Settings > Secrets) me sahi GEMINI_API_KEY daalein.\n\nError: ${errMsg.slice(0, 220)}`
+        : `[Admin Alert] Gemini AI ki Free Tier daily limit full ho gayi hai (429 Rate Limit), isliye customers ko AI reply nahi ja raha.\n\nTurant chalu karne ke liye:\n1. Google AI Studio me Billing-enabled (Paid) ya nayi GEMINI_API_KEY banayein.\n2. Render -> Environment -> GEMINI_API_KEY aur AI Studio Settings > Secrets me update karke Deploy karein.\n\nError: ${errMsg.slice(0, 220)}`;
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: ownerChatId,
+        text: alertText,
+      }).catch(() => {});
+    }
+
+    if (chatId && hasMessage) {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: 'Bhai abhi bahut zyada messages ek saath aa rahe hain — thodi der me main khud aapko reply karta hoon, thoda wait karo.',
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (chatId && hasMessage) {
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: 'Bhai abhi reply aane me thoda time lag raha hai — 10 second me dobara message bhej do.',
+    }).catch(() => {});
+  }
 }
 
 // Per-chat FIFO queue so one customer's message never blocks the polling loop or another customer
@@ -3288,6 +3358,7 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
   }
 
   telegramStatus.handledTelegramMessages += 1;
+  telegramStatus.lastError = null;
   appendTurnsToLead({
     id: leadId,
     customerName,
@@ -3327,13 +3398,13 @@ export async function handleTelegramWebhookUpdate(
     try {
       await processTelegramUpdate(token, update);
     } catch (err) {
-      console.error('Webhook update handler error:', err instanceof Error ? err.message : String(err));
-      if (chatId && update.message) {
-        await callTelegramApi(token, 'sendMessage', {
-          chat_id: chatId,
-          text: 'Haan bhai, network thoda slow ho gaya tha — batao kya pooch rahe the, main yahin hoon.',
-        }).catch(() => {});
-      }
+      await handleTelegramUpdateError(
+        token,
+        chatId,
+        Boolean(update.message),
+        err,
+        'Webhook update handler error',
+      );
     }
   });
 
@@ -3480,16 +3551,13 @@ export function startTelegramBotIfConfigured() {
             try {
               await processTelegramUpdate(token, update);
             } catch (err) {
-              console.error(
-                'Update handler error:',
-                err instanceof Error ? err.message : String(err),
+              await handleTelegramUpdateError(
+                token,
+                chatId,
+                Boolean(update.message),
+                err,
+                'Update handler error',
               );
-              if (chatId && update.message) {
-                await callTelegramApi(token, 'sendMessage', {
-                  chat_id: chatId,
-                  text: 'Haan bhai, network thoda slow ho gaya tha — batao kya pooch rahe the, main yahin hoon.',
-                }).catch(() => {});
-              }
             }
           });
         }

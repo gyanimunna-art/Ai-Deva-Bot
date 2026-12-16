@@ -571,6 +571,7 @@ const pendingPayments = new Map();
 const awaitingUtr = new Map();
 const approvedChatIds = new Set();
 let hydrogenCooldownUntil = 0;
+let lastQuotaAlertAt = 0;
 
 const formatInr = (n) => '₹' + Math.round(Number(n) || 0).toLocaleString('en-IN');
 
@@ -910,7 +911,7 @@ async function replyToCustomer(chatId, text, isVoice = false) {
             },
           },
         },
-        { timeout_ms: timeoutMs },
+        { timeout_ms: timeoutMs, retries: { strategy: 'none' } },
       );
       const parsed = JSON.parse((response.output_text || '{}').trim());
       reply = (parsed.reply || '').trim();
@@ -920,15 +921,28 @@ async function replyToCustomer(chatId, text, isVoice = false) {
       if (reply) break;
     } catch (err) {
       lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (/API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg)) break;
       if (modelName === 'gemini-4-hydrogen') {
-        hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+        hydrogenCooldownUntil = Date.now() + 15 * 60 * 1000;
       }
     }
   }
 
   if (!reply) {
-    if (lastErr) console.error('AI error:', lastErr);
-    reply = 'Ek second bhai network slow chal raha hai, 1 minute me wapas reply karta hoon.';
+    const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || '');
+    if (lastErr) console.error('AI error:', errMsg);
+    const isQuotaOrAuth = /429|RESOURCE_EXHAUSTED|Rate limit|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg);
+    if (isQuotaOrAuth && OWNER_CHAT_ID && Date.now() - lastQuotaAlertAt > 15 * 60 * 1000) {
+      lastQuotaAlertAt = Date.now();
+      await bot.sendMessage(
+        OWNER_CHAT_ID,
+        '[Admin Alert] Gemini AI quota/key issue (429/Auth). Render Environment me nayi ya Billing-enabled GEMINI_API_KEY daalein.\\n\\n' + errMsg.slice(0, 220),
+      ).catch(() => {});
+    }
+    reply = isQuotaOrAuth
+      ? 'Bhai abhi bahut zyada messages ek saath aa rahe hain — thodi der me main khud reply karta hoon.'
+      : 'Bhai abhi reply aane me thoda time lag raha hai — 10 second me dobara message bhej do.';
   }
 
   memory.set(chatId, [...history, { role: label, text }, { role: 'Owner', text: reply }].slice(-12));
@@ -953,16 +967,18 @@ bot.on('voice', async (msg) => {
     const resp = await fetch(fileLink);
     const buf = Buffer.from(await resp.arrayBuffer());
     const mimeType = msg.voice.mime_type || 'audio/ogg';
-    const tr = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          { inlineData: { mimeType, data: buf.toString('base64') } },
-          { text: 'Transcribe this Hindi/Hinglish/English voice note cleanly in plain Roman Hinglish or Hindi. Return only the spoken text.' },
+    const tr = await ai.interactions.create(
+      {
+        model: 'gemini-4-hydrogen',
+        input: [
+          { type: 'audio', mime_type: mimeType, data: buf.toString('base64') },
+          { type: 'text', text: 'Transcribe this Hindi/Hinglish/English voice note cleanly in plain Roman Hinglish or Hindi. Return only the spoken text.' },
         ],
+        store: false,
       },
-    });
-    const spoken = (tr.text || '').trim();
+      { timeout_ms: 15000, retries: { strategy: 'none' } },
+    );
+    const spoken = (tr.output_text || '').trim();
     if (spoken) {
       await replyToCustomer(chatId, spoken, true);
       return;
