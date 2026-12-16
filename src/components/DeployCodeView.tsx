@@ -248,7 +248,7 @@ export function DeployCodeView({
             },
             {
               step: '02. Render.com Free Deploy',
-              body: 'Render.com par Google se login karein -> New Web Service -> GitHub repo select karein -> Build: npm install, Start: npm start (Free plan).',
+              body: 'Render.com -> New Web Service -> GitHub repo select karein -> Build: npm install --legacy-peer-deps && npm run build, Start: npm start (Free plan).',
             },
             {
               step: '03. Keys Add Karein',

@@ -344,6 +344,13 @@ let aiClient: GoogleGenAI | null = null;
 let audioAiClient: GoogleGenAI | null = null;
 let hydrogenCooldownUntil = 0;
 
+function isHydrogenBypassError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /429|RESOURCE_EXHAUSTED|Rate limit|quota|timed out|timeout|aborted|ContinuationInterruptedError|ECONNRESET|ETIMEDOUT|500|502|503|504|unavailable/i.test(
+    msg,
+  );
+}
+
 function isQuotaOrRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /429|RESOURCE_EXHAUSTED|Rate limit|quota/i.test(msg);
@@ -362,6 +369,9 @@ function getAiClient(): GoogleGenAI {
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
+        },
+        retryOptions: {
+          attempts: 1,
         },
       },
     });
@@ -384,6 +394,9 @@ function getAudioAiClient(): GoogleGenAI {
         headers: {
           'User-Agent': 'aistudio-build',
         },
+        retryOptions: {
+          attempts: 1,
+        },
       },
     });
   }
@@ -404,7 +417,17 @@ async function createInteractionWithFailover(
       : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 
   let lastErr: unknown;
-  for (const model of modelsToTry) {
+  for (let i = 0; i < modelsToTry.length; i += 1) {
+    const model = modelsToTry[i];
+    const hasBackup = i < modelsToTry.length - 1;
+    // Keep primary failover snappy so customers never wait 20s when gemini-4-hydrogen stalls
+    const attemptTimeoutMs =
+      model === 'gemini-4-hydrogen' && hasBackup
+        ? timeoutMs > 25000
+          ? Math.min(timeoutMs, 15000)
+          : Math.min(timeoutMs, 8000)
+        : Math.max(timeoutMs, 35000);
+
     try {
       const requestPayload = {
         ...params,
@@ -416,20 +439,22 @@ async function createInteractionWithFailover(
           : {}),
       } as InteractionCreateParams;
       const result = (await withTimeout(
-        ai.interactions.create(requestPayload),
-        timeoutMs,
+        ai.interactions.create(requestPayload, { timeout_ms: attemptTimeoutMs }),
+        attemptTimeoutMs + 500,
         `${label} (${model})`,
       )) as { output_text?: string };
       return result;
     } catch (err) {
       lastErr = err;
-      console.warn(
-        `${label} failed on ${model}:`,
-        err instanceof Error ? err.message.slice(0, 220) : String(err),
-      );
-      if (model === 'gemini-4-hydrogen' && isQuotaOrRateLimitError(err)) {
-        // Free-tier daily quota hit on gemini-4-hydrogen -> route straight to gemini-3.5-flash-lite for 10 min
-        hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+      if (model === 'gemini-4-hydrogen' && isHydrogenBypassError(err)) {
+        const cooldownMs = isQuotaOrRateLimitError(err) ? 60 * 60 * 1000 : 10 * 60 * 1000;
+        hydrogenCooldownUntil = Date.now() + cooldownMs;
+      }
+      if (!hasBackup) {
+        console.error(
+          `${label} exhausted all Gemini models (${model}):`,
+          err instanceof Error ? err.message.slice(0, 220) : String(err),
+        );
       }
     }
   }
@@ -479,31 +504,31 @@ export async function transcribeAudioBase64(
   try {
     const audioAi = getAudioAiClient();
     const interaction = await withTimeout(
-      audioAi.interactions.create({
-        model: 'gemini-3.5-transcribe',
-        input: [
-          {
-            type: 'audio',
-            data: base64Data,
-            mime_type: cleanMime,
-          },
-          {
-            type: 'text',
-            text: 'Transcribe this Hindi, Hinglish, or English voice message accurately word for word. Return only the spoken words.',
-          },
-        ],
-        store: false,
-      }),
-      20000,
+      audioAi.interactions.create(
+        {
+          model: 'gemini-3.5-transcribe',
+          input: [
+            {
+              type: 'audio',
+              data: base64Data,
+              mime_type: cleanMime,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe this Hindi, Hinglish, or English voice message accurately word for word. Return only the spoken words.',
+            },
+          ],
+          store: false,
+        },
+        { timeout_ms: 12000 },
+      ),
+      12500,
       'Audio transcription',
     );
     const out = (interaction.output_text ?? '').trim();
     if (out) return out;
-  } catch (err) {
-    console.warn(
-      'Primary transcribe fallback triggered:',
-      err instanceof Error ? err.message : String(err),
-    );
+  } catch {
+    // Smoothly fall back to multimodal Interactions failover below
   }
 
   // Fallback: multimodal audio transcription via Interactions API with automatic failover
@@ -1871,11 +1896,8 @@ export async function generateHumanBotReply(params: {
         };
       }
     }
-  } catch (err) {
-    console.warn(
-      'Structured interaction reply failed, retrying plain text:',
-      err instanceof Error ? err.message.slice(0, 220) : String(err),
-    );
+  } catch {
+    // Retry cleanly with plain-text Interactions failover below
   }
 
   // Secondary: Plain-text interaction retry (handles any JSON formatting edge case)

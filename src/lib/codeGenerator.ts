@@ -85,12 +85,13 @@ if not GEMINI_API_KEY:
 BOT_CONFIG = ${toPythonLiteral(payload)}
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode=None)
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=10_000))
 chat_memory = defaultdict(list)
 selected_plan_by_chat = {}
 pending_payments = {}
 awaiting_utr_by_chat = {}
 approved_chat_ids = set()
+hydrogen_cooldown_until = 0.0
 
 
 def get_public_base_url() -> str:
@@ -418,10 +419,13 @@ def reply_to_customer_text(chat_id: int, user_text: str, is_voice: bool = False)
     prefix = "Customer (Voice Note)" if is_voice else "Customer"
     prompt = f"Conversation:\\n{transcript}\\n\\n{prefix}: {user_text}" if transcript else f"{prefix}: {user_text}"
 
+    global hydrogen_cooldown_until
     reply = ""
     send_qr = False
     picked_plan = ""
-    for model_name in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+    models_to_try = ("gemini-3.5-flash-lite",) if time.time() < hydrogen_cooldown_until else ("gemini-4-hydrogen", "gemini-3.5-flash-lite")
+    last_exc = None
+    for model_name in models_to_try:
         try:
             cfg_kwargs = {
                 "system_instruction": build_system_prompt(chat_id),
@@ -443,9 +447,13 @@ def reply_to_customer_text(chat_id: int, user_text: str, is_voice: bool = False)
             if reply:
                 break
         except Exception as exc:
-            print(f"AI error ({model_name}):", exc)
+            last_exc = exc
+            if model_name == "gemini-4-hydrogen":
+                hydrogen_cooldown_until = time.time() + 600.0
 
     if not reply:
+        if last_exc:
+            print("AI error:", last_exc)
         reply = "Ek second bhai network slow chal raha hai, 1 minute me wapas reply karta hoon."
 
     chat_memory[chat_id].append((prefix, user_text))
@@ -473,8 +481,9 @@ def handle_voice_message(message):
         file_info = bot.get_file(file_obj.file_id)
         audio_bytes = bot.download_file(file_info.file_path)
         mime_type = getattr(file_obj, "mime_type", None) or "audio/ogg"
+        voice_model = "gemini-3.5-flash-lite" if time.time() < hydrogen_cooldown_until else "gemini-4-hydrogen"
         tr = ai_client.models.generate_content(
-            model="gemini-4-hydrogen",
+            model=voice_model,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
                 "Transcribe this Hindi/Hinglish/English voice note cleanly in plain Roman Hinglish or Hindi. Return only the spoken text.",
@@ -549,12 +558,19 @@ if (!GEMINI_API_KEY) throw new Error('Missing GEMINI_API_KEY');
 const BOT_CONFIG = ${JSON.stringify(payload, null, 2)};
 
 const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
-const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+const ai = new GoogleGenAI({
+  apiKey: GEMINI_API_KEY,
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+    retryOptions: { attempts: 1 },
+  },
+});
 const memory = new Map();
 const selectedPlans = new Map();
 const pendingPayments = new Map();
 const awaitingUtr = new Map();
 const approvedChatIds = new Set();
+let hydrogenCooldownUntil = 0;
 
 const formatInr = (n) => '₹' + Math.round(Number(n) || 0).toLocaleString('en-IN');
 
@@ -860,31 +876,42 @@ async function replyToCustomer(chatId, text, isVoice = false) {
   let reply = '';
   let sendQr = false;
   let pickedPlan = '';
+  const modelsToTry =
+    Date.now() < hydrogenCooldownUntil
+      ? ['gemini-3.5-flash-lite']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  let lastErr = null;
 
-  for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
+  for (let i = 0; i < modelsToTry.length; i += 1) {
+    const modelName = modelsToTry[i];
+    const hasBackup = i < modelsToTry.length - 1;
+    const timeoutMs = modelName === 'gemini-4-hydrogen' && hasBackup ? 8000 : 18000;
     try {
-      const response = await ai.interactions.create({
-        model: modelName,
-        input: prompt,
-        system_instruction: buildSystemInstruction(chatId),
-        store: false,
-        ...(modelName === 'gemini-4-hydrogen'
-          ? { generation_config: { thinking_level: 'low' } }
-          : {}),
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              reply: { type: 'string' },
-              sendScanner: { type: 'boolean' },
-              selectedPlan: { type: 'string' },
+      const response = await ai.interactions.create(
+        {
+          model: modelName,
+          input: prompt,
+          system_instruction: buildSystemInstruction(chatId),
+          store: false,
+          ...(modelName === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                reply: { type: 'string' },
+                sendScanner: { type: 'boolean' },
+                selectedPlan: { type: 'string' },
+              },
+              required: ['reply', 'sendScanner', 'selectedPlan'],
             },
-            required: ['reply', 'sendScanner', 'selectedPlan'],
           },
         },
-      });
+        { timeout_ms: timeoutMs },
+      );
       const parsed = JSON.parse((response.output_text || '{}').trim());
       reply = (parsed.reply || '').trim();
       sendQr = Boolean(parsed.sendScanner) && !approvedChatIds.has(chatId) && !hasPendingPayment(chatId);
@@ -892,11 +919,15 @@ async function replyToCustomer(chatId, text, isVoice = false) {
       if (pickedPlan) selectedPlans.set(chatId, pickedPlan);
       if (reply) break;
     } catch (err) {
-      console.error(\`AI error (\${modelName}):\`, err);
+      lastErr = err;
+      if (modelName === 'gemini-4-hydrogen') {
+        hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+      }
     }
   }
 
   if (!reply) {
+    if (lastErr) console.error('AI error:', lastErr);
     reply = 'Ek second bhai network slow chal raha hai, 1 minute me wapas reply karta hoon.';
   }
 
