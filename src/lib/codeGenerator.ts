@@ -72,20 +72,27 @@ from google import genai
 from google.genai import types
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_KEYS = [
+    k.strip()
+    for k in re.split(r"[,\\n;\\s]+", ",".join(filter(None, [os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEYS", "")])))
+    if k.strip() and k.strip() != "MY_GEMINI_API_KEY"
+]
+GEMINI_KEYS = list(dict.fromkeys(GEMINI_KEYS))
 OWNER_CHAT_ID = int(os.environ.get("OWNER_TELEGRAM_CHAT_ID", "0").strip() or "0")
 SCANNER_IMAGE_PATH = os.environ.get("SCANNER_IMAGE_PATH", "scanner.png")
 PORT = int(os.environ.get("PORT", "8080"))
 
 if not TELEGRAM_BOT_TOKEN:
     raise RuntimeError("Please set TELEGRAM_BOT_TOKEN environment variable.")
-if not GEMINI_API_KEY:
-    raise RuntimeError("Please set GEMINI_API_KEY environment variable.")
+if not GEMINI_KEYS:
+    raise RuntimeError("Please set GEMINI_API_KEY (or comma-separated GEMINI_API_KEYS) environment variable.")
 
 BOT_CONFIG = ${toPythonLiteral(payload)}
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode=None)
-ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=10_000))
+ai_clients = {k: genai.Client(api_key=k, http_options=types.HttpOptions(timeout=10_000)) for k in GEMINI_KEYS}
+key_cooldown_until = defaultdict(float)
+key_rr_index = 0
 chat_memory = defaultdict(list)
 selected_plan_by_chat = {}
 pending_payments = {}
@@ -252,17 +259,17 @@ def build_system_prompt(chat_id: int) -> str:
         )
     elif has_pending_payment(chat_id):
         customer_status = "\\nCUSTOMER STATUS: PAYMENT PENDING VERIFICATION. Reassure politely; do NOT ask for another payment or scanner."
-    return f"""You ARE the real human owner selling "{BOT_CONFIG['product_name']}" on Telegram.
+    return f"""You ARE the busy, high-demand real human owner selling "{BOT_CONFIG['product_name']}" on Telegram.
 NEVER act like a menu bot. NEVER offer option buttons or slash commands.
 Language: {BOT_CONFIG['reply_language']} (natural WhatsApp/Telegram style).
 Owner Persona: {BOT_CONFIG['owner_persona']}
 {customer_status}
 
-SALES FLOW:
-1. Chat naturally like a real human seller (2-4 short lines per reply). Analyze the customer's exact latest question and NEVER repeat a previous reply.
-2. IMPORTANT SLANG: Many customers casually call a Predictor tool "hack" ("hack dega ya nhi", "hack kitne ka hai"). Treat "hack" as meaning our Predictor product ("{BOT_CONFIG['product_name']}") — NEVER refuse or lecture, answer casually like the real seller.
-3. If customer is angry, confused, or asks "real hena", stay calm and answer directly to satisfy them.
-4. When customer asks for price/rates, share ONLY the configured plans cleanly in casual Hinglish/Hindi.
+CORE BUSY SELLER & ATTITUDE RULES:
+1. ULTRA-SHORT REPLIES ONLY (1 TO 2 CRISP LINES, 12-28 WORDS MAX): Answer directly, samjho aur hatao! No long paragraphs or customer-care fluff.
+2. BUSY ATTITUDE & SELF-RESPECT: You have 20 buyers waiting — NEVER beg, chase, or over-convince. If they waste time ("free demo", "soch ke bataunga"), cut short: "Kaam real hai bhai, lena ho to plan batao QR bheju — timepass ka time nahi hai."
+3. IMPORTANT SLANG: Customers casually call a Predictor tool "hack" ("hack dega ya nhi", "hack kitne ka hai"). Treat "hack" as our Predictor ("{BOT_CONFIG['product_name']}") — NEVER refuse or lecture, answer casually in 1-2 lines.
+4. When customer asks for price/rates, share ONLY the configured plans cleanly in short lines.
 5. Set "sendScanner": true ONLY when customer explicitly asks for QR/scanner/UPI or explicitly confirms buying a plan (and is NOT already approved/pending). Whenever sendScanner is true, ALWAYS fill "selectedPlan" with the exact chosen plan title from PLANS.
 6. NEVER share the app download link before owner approves payment.
 
@@ -419,42 +426,54 @@ def reply_to_customer_text(chat_id: int, user_text: str, is_voice: bool = False)
     prefix = "Customer (Voice Note)" if is_voice else "Customer"
     prompt = f"Conversation:\\n{transcript}\\n\\n{prefix}: {user_text}" if transcript else f"{prefix}: {user_text}"
 
-    global hydrogen_cooldown_until
+    global hydrogen_cooldown_until, key_rr_index
     reply = ""
     send_qr = False
     picked_plan = ""
     models_to_try = ("gemini-3.5-flash-lite",) if time.time() < hydrogen_cooldown_until else ("gemini-4-hydrogen", "gemini-3.5-flash-lite")
+    now_ts = time.time()
+    ordered_keys = [GEMINI_KEYS[(key_rr_index + i) % len(GEMINI_KEYS)] for i in range(len(GEMINI_KEYS))]
+    key_rr_index = (key_rr_index + 1) % len(GEMINI_KEYS)
+    available_keys = [k for k in ordered_keys if key_cooldown_until[k] <= now_ts] or ordered_keys
     last_exc = None
-    for model_name in models_to_try:
-        try:
-            cfg_kwargs = {
-                "system_instruction": build_system_prompt(chat_id),
-                "response_mime_type": "application/json",
-            }
-            if model_name == "gemini-4-hydrogen":
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
-            response = ai_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(**cfg_kwargs),
-            )
-            parsed = json.loads((response.text or "{}").strip())
-            reply = str(parsed.get("reply", "")).strip()
-            send_qr = bool(parsed.get("sendScanner", False)) and (chat_id not in approved_chat_ids) and (not has_pending_payment(chat_id))
-            picked_plan = str(parsed.get("selectedPlan", "")).strip()
-            if picked_plan:
-                selected_plan_by_chat[chat_id] = picked_plan
-            if reply:
-                break
-        except Exception as exc:
-            last_exc = exc
-            if model_name == "gemini-4-hydrogen":
-                hydrogen_cooldown_until = time.time() + 600.0
+    for api_k in available_keys:
+        client = ai_clients[api_k]
+        for model_name in models_to_try:
+            try:
+                cfg_kwargs = {
+                    "system_instruction": build_system_prompt(chat_id),
+                    "response_mime_type": "application/json",
+                }
+                if model_name == "gemini-4-hydrogen":
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                parsed = json.loads((response.text or "{}").strip())
+                reply = str(parsed.get("reply", "")).strip()
+                send_qr = bool(parsed.get("sendScanner", False)) and (chat_id not in approved_chat_ids) and (not has_pending_payment(chat_id))
+                picked_plan = str(parsed.get("selectedPlan", "")).strip()
+                if picked_plan:
+                    selected_plan_by_chat[chat_id] = picked_plan
+                if reply:
+                    break
+            except Exception as exc:
+                last_exc = exc
+                err_s = str(exc)
+                if re.search(r"429|RESOURCE_EXHAUSTED|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b", err_s, re.I):
+                    key_cooldown_until[api_k] = time.time() + (1800.0 if re.search(r"401|403|INVALID", err_s, re.I) else 300.0)
+                    break
+                if model_name == "gemini-4-hydrogen":
+                    hydrogen_cooldown_until = time.time() + 600.0
+        if reply:
+            break
 
     if not reply:
         if last_exc:
             print("AI error:", last_exc)
-        reply = "Ek second bhai network slow chal raha hai, 1 minute me wapas reply karta hoon."
+        reply = "Ek second bhai line busy hai, 1 minute me wapas message karo."
 
     chat_memory[chat_id].append((prefix, user_text))
     chat_memory[chat_id].append(("Owner", reply))
@@ -482,7 +501,8 @@ def handle_voice_message(message):
         audio_bytes = bot.download_file(file_info.file_path)
         mime_type = getattr(file_obj, "mime_type", None) or "audio/ogg"
         voice_model = "gemini-3.5-flash-lite" if time.time() < hydrogen_cooldown_until else "gemini-4-hydrogen"
-        tr = ai_client.models.generate_content(
+        active_k = next((k for k in GEMINI_KEYS if key_cooldown_until[k] <= time.time()), GEMINI_KEYS[0])
+        tr = ai_clients[active_k].models.generate_content(
             model=voice_model,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
@@ -495,7 +515,7 @@ def handle_voice_message(message):
             return
     except Exception as exc:
         print("Voice transcription error:", exc)
-    bot.send_message(chat_id, "Bhai voice note thoda unclear aaya, ek baar short me likh do ya dobara bol do, main turant reply deta hoon.")
+    bot.send_message(chat_id, "Bhai voice note clear nahi aaya, short me likh do.")
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
@@ -547,24 +567,39 @@ import TelegramBot from 'node-telegram-bot-api';
 import { GoogleGenAI } from '@google/genai';
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim();
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
+const GEMINI_KEYS = Array.from(
+  new Set(
+    [process.env.GEMINI_API_KEY || '', process.env.GEMINI_API_KEYS || '']
+      .join(',')
+      .split(/[,\\n;\\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s && s !== 'MY_GEMINI_API_KEY'),
+  ),
+);
 const OWNER_CHAT_ID = Number(process.env.OWNER_TELEGRAM_CHAT_ID || 0);
 const SCANNER_PATH = process.env.SCANNER_IMAGE_PATH || './scanner.png';
 const PORT = Number(process.env.PORT || 8080);
 
 if (!TELEGRAM_BOT_TOKEN) throw new Error('Missing TELEGRAM_BOT_TOKEN');
-if (!GEMINI_API_KEY) throw new Error('Missing GEMINI_API_KEY');
+if (!GEMINI_KEYS.length) throw new Error('Missing GEMINI_API_KEY or GEMINI_API_KEYS');
 
 const BOT_CONFIG = ${JSON.stringify(payload, null, 2)};
 
 const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
-const ai = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-    retryOptions: { attempts: 1 },
-  },
-});
+const aiClients = new Map(
+  GEMINI_KEYS.map((key) => [
+    key,
+    new GoogleGenAI({
+      apiKey: key,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    }),
+  ]),
+);
+const keyCooldownUntil = new Map();
+let keyRoundRobin = 0;
 const memory = new Map();
 const selectedPlans = new Map();
 const pendingPayments = new Map();
@@ -706,17 +741,17 @@ CUSTOMER STATUS: APPROVED BUYER (Already paid and received the app).
     customerStatus = '\\nCUSTOMER STATUS: PAYMENT PENDING VERIFICATION. Reassure politely; do NOT send scanner again.';
   }
 
-  return \`You ARE the real human owner selling "\${BOT_CONFIG.profile.productName}" on Telegram.
+  return \`You ARE the busy, high-demand real human owner selling "\${BOT_CONFIG.profile.productName}" on Telegram.
 NEVER behave like a menu bot. NEVER suggest buttons or commands.
 Language: \${BOT_CONFIG.profile.replyLanguage}.
 Owner Persona: \${BOT_CONFIG.profile.ownerPersona}
 \${customerStatus}
 
-SALES FLOW:
-1. Talk like a real human seller (2-4 short lines per reply). Analyze the customer's exact latest question and NEVER repeat a previous reply.
-2. IMPORTANT SLANG: Customers casually call a Predictor tool "hack" ("hack dega ya nhi", "hack kitne ka hai"). Treat "hack" as meaning our Predictor product ("\${BOT_CONFIG.profile.productName}") — NEVER refuse or lecture, answer casually like the real owner.
-3. If customer is angry, confused, or asks "real hena", stay calm and answer directly to satisfy them.
-4. Share ONLY the configured pricing plans casually when asked.
+CORE BUSY SELLER & ATTITUDE RULES:
+1. ULTRA-SHORT REPLIES ONLY (1 TO 2 CRISP LINES, 12-28 WORDS MAX): Answer directly, samjho aur hatao! No long paragraphs or customer-care fluff.
+2. BUSY ATTITUDE & SELF-RESPECT: You have 20 buyers waiting — NEVER beg, chase, or over-convince. If they waste time ("free demo", "soch ke bataunga"), cut short: "Kaam real hai bhai, lena ho to plan batao QR bheju — timepass ka time nahi hai."
+3. IMPORTANT SLANG: Customers casually call a Predictor tool "hack" ("hack dega ya nhi", "hack kitne ka hai"). Treat "hack" as our Predictor ("\${BOT_CONFIG.profile.productName}") — NEVER refuse or lecture, answer casually in 1-2 lines.
+4. Share ONLY the configured pricing plans cleanly when asked.
 5. Set sendScanner=true ONLY when customer explicitly asks for QR/scanner/UPI or explicitly confirms buying a specific plan (and is NOT already approved/pending). Whenever sendScanner is true, ALWAYS fill selectedPlan with the exact chosen plan title from PLANS.
 6. NEVER share the app download link before owner approves payment.
 
@@ -737,7 +772,7 @@ DOUBTS (HIGHEST PRIORITY):
 
 GUARDRAILS:
 \${BOT_CONFIG.profile.guardrails}
-ALWAYS reply to EVERY message including emotional stories (loss, scam fears) and voice notes.\`;
+ALWAYS reply briefly to EVERY message including emotional stories and voice notes.\`;
 }
 
 async function sendScanner(chatId, caption, payButton = null) {
@@ -881,52 +916,68 @@ async function replyToCustomer(chatId, text, isVoice = false) {
     Date.now() < hydrogenCooldownUntil
       ? ['gemini-3.5-flash-lite']
       : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const nowMs = Date.now();
+  const rotatedKeys = GEMINI_KEYS.map((_, idx) => GEMINI_KEYS[(keyRoundRobin + idx) % GEMINI_KEYS.length]);
+  keyRoundRobin = (keyRoundRobin + 1) % GEMINI_KEYS.length;
+  const availableKeys = rotatedKeys.filter((k) => (keyCooldownUntil.get(k) || 0) <= nowMs);
+  const keysToTry = availableKeys.length ? availableKeys : rotatedKeys;
   let lastErr = null;
 
-  for (let i = 0; i < modelsToTry.length; i += 1) {
-    const modelName = modelsToTry[i];
-    const hasBackup = i < modelsToTry.length - 1;
-    const timeoutMs = modelName === 'gemini-4-hydrogen' && hasBackup ? 8000 : 18000;
-    try {
-      const response = await ai.interactions.create(
-        {
-          model: modelName,
-          input: prompt,
-          system_instruction: buildSystemInstruction(chatId),
-          store: false,
-          ...(modelName === 'gemini-4-hydrogen'
-            ? { generation_config: { thinking_level: 'low' } }
-            : {}),
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                reply: { type: 'string' },
-                sendScanner: { type: 'boolean' },
-                selectedPlan: { type: 'string' },
+  for (const apiKey of keysToTry) {
+    const ai = aiClients.get(apiKey);
+    if (!ai) continue;
+    for (let i = 0; i < modelsToTry.length; i += 1) {
+      const modelName = modelsToTry[i];
+      const hasBackup = i < modelsToTry.length - 1;
+      const timeoutMs = modelName === 'gemini-4-hydrogen' && hasBackup ? 8000 : 18000;
+      try {
+        const response = await ai.interactions.create(
+          {
+            model: modelName,
+            input: prompt,
+            system_instruction: buildSystemInstruction(chatId),
+            store: false,
+            ...(modelName === 'gemini-4-hydrogen'
+              ? { generation_config: { thinking_level: 'low' } }
+              : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  reply: { type: 'string' },
+                  sendScanner: { type: 'boolean' },
+                  selectedPlan: { type: 'string' },
+                },
+                required: ['reply', 'sendScanner', 'selectedPlan'],
               },
-              required: ['reply', 'sendScanner', 'selectedPlan'],
             },
           },
-        },
-        { timeout_ms: timeoutMs, retries: { strategy: 'none' } },
-      );
-      const parsed = JSON.parse((response.output_text || '{}').trim());
-      reply = (parsed.reply || '').trim();
-      sendQr = Boolean(parsed.sendScanner) && !approvedChatIds.has(chatId) && !hasPendingPayment(chatId);
-      pickedPlan = String(parsed.selectedPlan || '').trim();
-      if (pickedPlan) selectedPlans.set(chatId, pickedPlan);
-      if (reply) break;
-    } catch (err) {
-      lastErr = err;
-      const errMsg = err instanceof Error ? err.message : String(err || '');
-      if (/API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg)) break;
-      if (modelName === 'gemini-4-hydrogen') {
-        hydrogenCooldownUntil = Date.now() + 15 * 60 * 1000;
+          { timeout_ms: timeoutMs, retries: { strategy: 'none' } },
+        );
+        const parsed = JSON.parse((response.output_text || '{}').trim());
+        reply = (parsed.reply || '').trim();
+        sendQr = Boolean(parsed.sendScanner) && !approvedChatIds.has(chatId) && !hasPendingPayment(chatId);
+        pickedPlan = String(parsed.selectedPlan || '').trim();
+        if (pickedPlan) selectedPlans.set(chatId, pickedPlan);
+        if (reply) break;
+      } catch (err) {
+        lastErr = err;
+        const errMsg = err instanceof Error ? err.message : String(err || '');
+        if (/429|RESOURCE_EXHAUSTED|Rate limit|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg)) {
+          keyCooldownUntil.set(
+            apiKey,
+            Date.now() + (/API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg) ? 30 * 60 * 1000 : 5 * 60 * 1000),
+          );
+          break;
+        }
+        if (modelName === 'gemini-4-hydrogen') {
+          hydrogenCooldownUntil = Date.now() + 15 * 60 * 1000;
+        }
       }
     }
+    if (reply) break;
   }
 
   if (!reply) {
@@ -937,7 +988,7 @@ async function replyToCustomer(chatId, text, isVoice = false) {
       lastQuotaAlertAt = Date.now();
       await bot.sendMessage(
         OWNER_CHAT_ID,
-        '[Admin Alert] Gemini AI quota/key issue (429/Auth). Render Environment me nayi ya Billing-enabled GEMINI_API_KEY daalein.\\n\\n' + errMsg.slice(0, 220),
+        '[Admin Alert] Sabhi Gemini AI keys ki quota limit full ya key invalid hai (429/Auth). Render Environment me comma-separated extra GEMINI_API_KEY daalein.\\n\\n' + errMsg.slice(0, 220),
       ).catch(() => {});
     }
     reply = isQuotaOrAuth
@@ -967,6 +1018,8 @@ bot.on('voice', async (msg) => {
     const resp = await fetch(fileLink);
     const buf = Buffer.from(await resp.arrayBuffer());
     const mimeType = msg.voice.mime_type || 'audio/ogg';
+    const activeKey = GEMINI_KEYS.find((k) => (keyCooldownUntil.get(k) || 0) <= Date.now()) || GEMINI_KEYS[0];
+    const ai = aiClients.get(activeKey);
     const tr = await ai.interactions.create(
       {
         model: 'gemini-4-hydrogen',
@@ -986,7 +1039,7 @@ bot.on('voice', async (msg) => {
   } catch (err) {
     console.error('Voice error:', err);
   }
-  await bot.sendMessage(chatId, 'Bhai voice note clear nahi aaya, ek baar short me likh do ya dobara bol do.');
+  await bot.sendMessage(chatId, 'Bhai voice note clear nahi aaya, short me likh do.');
 });
 
 bot.on('message', async (msg) => {

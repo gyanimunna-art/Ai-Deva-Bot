@@ -9,9 +9,11 @@ import {
   analyzeOwnerVoiceTraining,
   appendTurnsToLead,
   buildPayNowInfoForChat,
+  clearCompletedPaymentHistory,
   clearCustomScannerImage,
   disableTelegramWebhook,
   enableTelegramWebhook,
+  exportFullBotBackup,
   generateHumanBotReply,
   getActiveBotConfig,
   getBotBehaviorRules,
@@ -25,7 +27,9 @@ import {
   handleCustomerScreenshotSubmission,
   handleTelegramWebhookUpdate,
   hydrateLeadsFromCloud,
+  hydrateServerStateFromRemote,
   readScreenshotFile,
+  restoreFullBotBackup,
   reviewPaymentRequest,
   runAiBotTrainer,
   runPendingQrFollowUps,
@@ -634,6 +638,83 @@ async function startServer() {
     res.json({ payments: getPaymentRequests() });
   });
 
+  app.post('/api/bot/payments/clear-history', (_req, res) => {
+    const result = clearCompletedPaymentHistory();
+    res.json({ ok: true, ...result });
+  });
+
+  app.get('/api/bot/backup', (_req, res) => {
+    res.json(exportFullBotBackup());
+  });
+
+  app.post('/api/bot/restore', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const validatedConfig = body.config ? validateBotConfig(body.config) : null;
+      const rawRules =
+        body.behaviorRules && typeof body.behaviorRules === 'object'
+          ? (body.behaviorRules as Record<string, unknown>)
+          : null;
+      const sanitizedRules = rawRules
+        ? {
+            singlePendingRequestOnly:
+              typeof rawRules.singlePendingRequestOnly === 'boolean'
+                ? rawRules.singlePendingRequestOnly
+                : undefined,
+            requireUtrWithScreenshot:
+              typeof rawRules.requireUtrWithScreenshot === 'boolean'
+                ? rawRules.requireUtrWithScreenshot
+                : undefined,
+            autoReadScreenshotUtr:
+              typeof rawRules.autoReadScreenshotUtr === 'boolean'
+                ? rawRules.autoReadScreenshotUtr
+                : undefined,
+            utrDigitsRequired:
+              typeof rawRules.utrDigitsRequired === 'number'
+                ? rawRules.utrDigitsRequired
+                : undefined,
+            trackApprovedCustomers:
+              typeof rawRules.trackApprovedCustomers === 'boolean'
+                ? rawRules.trackApprovedCustomers
+                : undefined,
+            antiTimepassGuard:
+              typeof rawRules.antiTimepassGuard === 'boolean'
+                ? rawRules.antiTimepassGuard
+                : undefined,
+            qrFollowUpEnabled:
+              typeof rawRules.qrFollowUpEnabled === 'boolean'
+                ? rawRules.qrFollowUpEnabled
+                : undefined,
+            qrFollowUpDelayMinutes:
+              typeof rawRules.qrFollowUpDelayMinutes === 'number'
+                ? rawRules.qrFollowUpDelayMinutes
+                : undefined,
+            postApprovalHostingGuide:
+              typeof rawRules.postApprovalHostingGuide === 'string'
+                ? rawRules.postApprovalHostingGuide
+                : undefined,
+            postApprovalLicenseKeyGuide:
+              typeof rawRules.postApprovalLicenseKeyGuide === 'string'
+                ? rawRules.postApprovalLicenseKeyGuide
+                : undefined,
+            customWorkflowRules: Array.isArray(rawRules.customWorkflowRules)
+              ? rawRules.customWorkflowRules.map((r) => String(r))
+              : undefined,
+          }
+        : null;
+      const scannerDataUrl =
+        typeof body.customScannerDataUrl === 'string' ? body.customScannerDataUrl : null;
+      const restored = restoreFullBotBackup({
+        config: validatedConfig,
+        behaviorRules: sanitizedRules,
+        customScannerDataUrl: scannerDataUrl,
+      });
+      res.json({ ok: true, ...restored });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed.' });
+    }
+  });
+
   app.post('/api/bot/payments/:id/review', async (req, res) => {
     try {
       const id = str(req.params.id, 100);
@@ -916,6 +997,7 @@ async function startServer() {
     });
   }
 
+  await hydrateServerStateFromRemote();
   startTelegramBotIfConfigured();
 
   app.listen(PORT, '0.0.0.0', () => {

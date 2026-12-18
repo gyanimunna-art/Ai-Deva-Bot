@@ -195,6 +195,7 @@ export interface LiveBotStatus {
   webhookEnabled?: boolean;
   webhookUrl?: string | null;
   lastPollAt?: string | null;
+  remotePersistenceEnabled?: boolean;
 }
 
 export type ActiveTab =

@@ -6,6 +6,7 @@ import {
   Maximize2,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ interface ApprovalsViewProps {
   payments: PaymentApprovalRequest[];
   loading: boolean;
   onRefresh: () => void;
+  onClearHistory: () => Promise<void>;
   onReview: (requestId: string, decision: 'approved' | 'rejected') => Promise<void>;
   onGoToSimulator: () => void;
 }
@@ -43,11 +45,13 @@ export function ApprovalsView({
   payments,
   loading,
   onRefresh,
+  onClearHistory,
   onReview,
   onGoToSimulator,
 }: ApprovalsViewProps) {
   const [filter, setFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [zoomedShot, setZoomedShot] = useState<{ url: string; title: string } | null>(null);
 
@@ -62,6 +66,7 @@ export function ApprovalsView({
 
   const pendingCount = payments.filter((p) => p.status === 'pending').length;
   const approvedCount = payments.filter((p) => p.status === 'approved').length;
+  const historyCount = payments.filter((p) => p.status !== 'pending').length;
 
   const filtered = payments.filter((p) => filter === 'all' || p.status === filter);
 
@@ -71,6 +76,16 @@ export function ApprovalsView({
       await onReview(id, decision);
     } finally {
       setProcessingId(null);
+    }
+  }
+
+  async function handleClearCompleted() {
+    if (historyCount === 0 || clearing) return;
+    setClearing(true);
+    try {
+      await onClearHistory();
+    } finally {
+      setClearing(false);
     }
   }
 
@@ -139,6 +154,16 @@ export function ApprovalsView({
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh
+            </button>
+            <button
+              type="button"
+              disabled={historyCount === 0 || clearing}
+              onClick={() => void handleClearCompleted()}
+              title="Approved aur Rejected requests clear karein (Pending safe rahega)"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#DC2626] bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {clearing ? 'Clearing...' : 'Clear History'}
             </button>
           </div>
         </div>

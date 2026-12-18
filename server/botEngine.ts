@@ -112,6 +112,9 @@ function loadRuntimeState() {
           plans: parsed.plans,
           doubts: cleanedDoubts,
         };
+        if (!lastSyncedAt) {
+          lastSyncedAt = new Date().toISOString();
+        }
       }
     }
     if (fs.existsSync(LEADS_FILE)) {
@@ -184,16 +187,270 @@ function loadRuntimeState() {
   }
 }
 
+const REMOTE_STATE_KEY = 'predictorbot:state:v1';
+let remoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let hydratingFromRemote = false;
+
+export function isRemotePersistenceEnabled(): boolean {
+  return Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
+  );
+}
+
+function getCustomScannerBackupPayload(): { dataUrl: string; mimeType: string } | null {
+  if (!customScannerMeta) return null;
+  const fullPath = path.resolve(DATA_DIR, path.basename(customScannerMeta.filename));
+  if (!fullPath.startsWith(DATA_DIR + path.sep) || !fs.existsSync(fullPath)) return null;
+  try {
+    const b64 = fs.readFileSync(fullPath).toString('base64');
+    return {
+      dataUrl: `data:${customScannerMeta.mimeType};base64,${b64}`,
+      mimeType: customScannerMeta.mimeType,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getCustomScannerDataUrl(): string {
+  return getCustomScannerBackupPayload()?.dataUrl ?? '';
+}
+
+function buildRemoteStateSnapshot() {
+  return {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    lastSyncedAt,
+    config: activeConfig,
+    behaviorRules,
+    customScanner: getCustomScannerBackupPayload(),
+    trainingLogs: trainingLogs.slice(0, 50),
+    leads: activeLeads.slice(0, 100),
+    payments: paymentRequests.slice(0, 100),
+    broadcasts: broadcastLogs.slice(0, 50),
+    webhookMeta,
+    awaitingUtrByLead,
+  };
+}
+
+async function pushRemoteStateToUpstash(): Promise<void> {
+  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!baseUrl || !token) return;
+  try {
+    const payload = JSON.stringify(buildRemoteStateSnapshot());
+    await fetchWithTimeout(
+      `${baseUrl}/set/${encodeURIComponent(REMOTE_STATE_KEY)}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
+        body: payload,
+      },
+      8000,
+    );
+  } catch (err) {
+    console.warn('Remote state sync skipped:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function scheduleRemoteStateSave() {
+  if (hydratingFromRemote || !isRemotePersistenceEnabled()) return;
+  if (remoteSaveTimer) clearTimeout(remoteSaveTimer);
+  remoteSaveTimer = setTimeout(() => {
+    remoteSaveTimer = null;
+    void pushRemoteStateToUpstash();
+  }, 450);
+}
+
+export async function hydrateServerStateFromRemote(): Promise<boolean> {
+  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!baseUrl || !token) return false;
+  try {
+    const res = await fetchWithTimeout(
+      `${baseUrl}/get/${encodeURIComponent(REMOTE_STATE_KEY)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      8000,
+    );
+    if (!res.ok) return false;
+    const json = (await res.json()) as { result?: string | null };
+    if (!json.result || typeof json.result !== 'string') return false;
+    const snap = JSON.parse(json.result) as Partial<ReturnType<typeof buildRemoteStateSnapshot>>;
+    if (!snap || typeof snap !== 'object') return false;
+
+    hydratingFromRemote = true;
+    try {
+      if (snap.config?.profile && Array.isArray(snap.config.plans) && Array.isArray(snap.config.doubts)) {
+        activeConfig = snap.config;
+        lastSyncedAt = snap.lastSyncedAt || snap.savedAt || new Date().toISOString();
+        persistJson(CONFIG_FILE, activeConfig);
+      }
+      if (snap.behaviorRules && typeof snap.behaviorRules === 'object') {
+        behaviorRules = { ...DEFAULT_BEHAVIOR_RULES, ...snap.behaviorRules };
+        persistJson(BEHAVIOR_RULES_FILE, behaviorRules);
+      }
+      if (snap.customScanner?.dataUrl) {
+        saveCustomScannerImage(snap.customScanner.dataUrl);
+      }
+      if (Array.isArray(snap.trainingLogs)) {
+        trainingLogs = snap.trainingLogs.slice(0, 50);
+        persistJson(TRAINING_LOGS_FILE, trainingLogs);
+      }
+      if (Array.isArray(snap.leads)) {
+        activeLeads = snap.leads.slice(0, 100);
+        persistJson(LEADS_FILE, activeLeads);
+      }
+      if (Array.isArray(snap.payments)) {
+        paymentRequests = snap.payments.slice(0, 100);
+        persistJson(PAYMENTS_FILE, paymentRequests);
+      }
+      if (Array.isArray(snap.broadcasts)) {
+        broadcastLogs = snap.broadcasts.slice(0, 50);
+        persistJson(BROADCASTS_FILE, broadcastLogs);
+      }
+      if (snap.webhookMeta && typeof snap.webhookMeta.url === 'string') {
+        webhookMeta = { enabled: Boolean(snap.webhookMeta.enabled), url: snap.webhookMeta.url };
+        persistJson(WEBHOOK_META_FILE, webhookMeta);
+      }
+      if (snap.awaitingUtrByLead && typeof snap.awaitingUtrByLead === 'object') {
+        awaitingUtrByLead = snap.awaitingUtrByLead;
+        persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+      }
+      pruneOldCompletedPayments();
+      console.log('Restored bot configuration, plans, QR & state from Upstash cloud backup.');
+      return true;
+    } finally {
+      hydratingFromRemote = false;
+    }
+  } catch (err) {
+    console.warn('Remote state restore skipped:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export function exportFullBotBackup() {
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    syncedAt: lastSyncedAt,
+    config: activeConfig,
+    behaviorRules,
+    customScannerDataUrl: getCustomScannerDataUrl(),
+    webhookUrl: webhookMeta.url || '',
+  };
+}
+
+export function restoreFullBotBackup(input: {
+  config?: BotConfigPayload | null;
+  behaviorRules?: Partial<BotBehaviorRules> | null;
+  customScannerDataUrl?: string | null;
+}) {
+  if (input.config?.profile && Array.isArray(input.config.plans) && Array.isArray(input.config.doubts)) {
+    setActiveBotConfig(input.config);
+  }
+  if (input.behaviorRules && typeof input.behaviorRules === 'object') {
+    setBotBehaviorRules(input.behaviorRules);
+  }
+  if (typeof input.customScannerDataUrl === 'string' && input.customScannerDataUrl.startsWith('data:image/')) {
+    saveCustomScannerImage(input.customScannerDataUrl);
+  }
+  return {
+    config: activeConfig,
+    behaviorRules,
+    hasCustomScanner: Boolean(customScannerMeta),
+    syncedAt: lastSyncedAt,
+  };
+}
+
 function persistJson(filePath: string, data: unknown) {
   try {
     ensureDirs();
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+    scheduleRemoteStateSave();
   } catch (err) {
     console.warn('Could not persist runtime file:', err instanceof Error ? err.message : String(err));
   }
 }
 
+function getIstDateKey(isoOrNow?: string | Date | null): string {
+  const dt = isoOrNow ? new Date(isoOrNow) : new Date();
+  if (Number.isNaN(dt.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(dt);
+}
+
+function ensureApprovedLeadMarked(leadId: string, approvedAtIso: string | null) {
+  const lead = activeLeads.find((l) => l.id === leadId);
+  if (lead && lead.status !== 'approved') {
+    lead.status = 'approved';
+    if (!lead.approvedAt) lead.approvedAt = approvedAtIso || new Date().toISOString();
+    persistJson(LEADS_FILE, activeLeads);
+  }
+}
+
+export function pruneOldCompletedPayments(): number {
+  const todayIst = getIstDateKey();
+  const before = paymentRequests.length;
+  const kept: PaymentApprovalRequest[] = [];
+  let leadsTouched = false;
+
+  for (const req of paymentRequests) {
+    if (req.status === 'pending') {
+      kept.push(req);
+      continue;
+    }
+    const dayKey = getIstDateKey(req.reviewedAt || req.createdAt);
+    if (dayKey === todayIst) {
+      kept.push(req);
+    } else if (req.status === 'approved') {
+      const lead = activeLeads.find((l) => l.id === req.leadId);
+      if (lead && lead.status !== 'approved') {
+        lead.status = 'approved';
+        if (!lead.approvedAt) lead.approvedAt = req.reviewedAt || req.createdAt;
+        leadsTouched = true;
+      }
+    }
+  }
+
+  const removed = before - kept.length;
+  if (removed > 0) {
+    paymentRequests = kept;
+    if (leadsTouched) persistJson(LEADS_FILE, activeLeads);
+    persistJson(PAYMENTS_FILE, paymentRequests);
+  }
+  return removed;
+}
+
+export function clearCompletedPaymentHistory(): {
+  removedCount: number;
+  payments: PaymentApprovalRequest[];
+} {
+  const before = paymentRequests.length;
+  for (const req of paymentRequests) {
+    if (req.status === 'approved') {
+      ensureApprovedLeadMarked(req.leadId, req.reviewedAt || req.createdAt);
+    }
+  }
+  paymentRequests = paymentRequests.filter((r) => r.status === 'pending');
+  const removedCount = before - paymentRequests.length;
+  if (removedCount > 0) {
+    persistJson(PAYMENTS_FILE, paymentRequests);
+  }
+  return { removedCount, payments: paymentRequests };
+}
+
 loadRuntimeState();
+pruneOldCompletedPayments();
 
 export function getActiveBotConfig(): BotConfigPayload {
   return activeConfig;
@@ -215,6 +472,7 @@ export function getLeadById(id: string): CustomerLead | null {
 }
 
 export function getPaymentRequests(): PaymentApprovalRequest[] {
+  pruneOldCompletedPayments();
   return paymentRequests;
 }
 
@@ -337,11 +595,13 @@ function addTrainingLog(entry: TrainingSessionLog) {
 }
 
 // ============================================================================
-// Shared Gemini Clients (Module-Scope: ai for text/multimodal, audioAi v1beta)
+// Shared Gemini Clients with Multi-Key Rotation & Fast Failover
 // ============================================================================
 
-let aiClient: GoogleGenAI | null = null;
-let audioAiClient: GoogleGenAI | null = null;
+const aiClientsByKey = new Map<string, GoogleGenAI>();
+const audioAiClientsByKey = new Map<string, GoogleGenAI>();
+const keyQuotaCooldownUntil = new Map<string, number>();
+const keyAuthCooldownUntil = new Map<string, number>();
 let hydrogenCooldownUntil = 0;
 
 function isHydrogenBypassError(err: unknown): boolean {
@@ -367,15 +627,39 @@ function isFatalAiConfigOrQuotaError(err: unknown): boolean {
   return isQuotaOrRateLimitError(err) || isAuthOrConfigError(err);
 }
 
-function getAiClient(): GoogleGenAI {
-  if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      throw new Error(
-        'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
-      );
-    }
-    aiClient = new GoogleGenAI({
+function getConfiguredGeminiKeys(): string[] {
+  const rawCombined = [process.env.GEMINI_API_KEY ?? '', process.env.GEMINI_API_KEYS ?? ''].join(',');
+  const parts = rawCombined
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unique: string[] = [];
+  for (const k of parts) {
+    if (!unique.includes(k)) unique.push(k);
+  }
+  return unique;
+}
+
+function getOrderedGeminiKeysForRequest(): string[] {
+  const all = getConfiguredGeminiKeys();
+  if (all.length === 0) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
+    );
+  }
+  const now = Date.now();
+  const ready = all.filter(
+    (k) => (keyAuthCooldownUntil.get(k) ?? 0) <= now && (keyQuotaCooldownUntil.get(k) ?? 0) <= now,
+  );
+  if (ready.length > 0) return ready;
+  const nonAuth = all.filter((k) => (keyAuthCooldownUntil.get(k) ?? 0) <= now);
+  return nonAuth.length > 0 ? nonAuth : all;
+}
+
+function getAiClientForKey(apiKey: string): GoogleGenAI {
+  let client = aiClientsByKey.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: {
@@ -386,19 +670,15 @@ function getAiClient(): GoogleGenAI {
         },
       },
     });
+    aiClientsByKey.set(apiKey, client);
   }
-  return aiClient;
+  return client;
 }
 
-function getAudioAiClient(): GoogleGenAI {
-  if (!audioAiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      throw new Error(
-        'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
-      );
-    }
-    audioAiClient = new GoogleGenAI({
+function getAudioAiClientForKey(apiKey: string): GoogleGenAI {
+  let client = audioAiClientsByKey.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -410,8 +690,9 @@ function getAudioAiClient(): GoogleGenAI {
         },
       },
     });
+    audioAiClientsByKey.set(apiKey, client);
   }
-  return audioAiClient;
+  return client;
 }
 
 type InteractionCreateParams = Parameters<GoogleGenAI['interactions']['create']>[0];
@@ -421,58 +702,67 @@ async function createInteractionWithFailover(
   timeoutMs: number,
   label: string,
 ): Promise<{ output_text?: string }> {
-  const ai = getAiClient();
-  const modelsToTry: Array<'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'> =
-    Date.now() < hydrogenCooldownUntil
-      ? ['gemini-3.5-flash-lite']
-      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
-
+  const keys = getOrderedGeminiKeysForRequest();
   let lastErr: unknown;
-  for (let i = 0; i < modelsToTry.length; i += 1) {
-    const model = modelsToTry[i];
-    const hasBackup = i < modelsToTry.length - 1;
-    // Keep primary failover snappy so customers never wait 20s when gemini-4-hydrogen stalls
-    const attemptTimeoutMs =
-      model === 'gemini-4-hydrogen' && hasBackup
-        ? timeoutMs > 25000
-          ? Math.min(timeoutMs, 15000)
-          : Math.min(timeoutMs, 8000)
-        : Math.max(timeoutMs, 35000);
 
-    try {
-      const requestPayload = {
-        ...params,
-        model,
-        store: false,
-        stream: false,
-        ...(model === 'gemini-4-hydrogen'
-          ? { generation_config: { thinking_level: 'low' as const } }
-          : {}),
-      } as InteractionCreateParams;
-      // Disable SDK internal 32s retry loop so 429/timeout fails over or surfaces immediately (<1s)
-      const result = (await withTimeout(
-        ai.interactions.create(requestPayload, {
-          timeout_ms: attemptTimeoutMs,
-          retries: { strategy: 'none' },
-        }),
-        attemptTimeoutMs + 500,
-        `${label} (${model})`,
-      )) as { output_text?: string };
-      return result;
-    } catch (err) {
-      lastErr = err;
-      if (isAuthOrConfigError(err)) {
-        break;
-      }
-      if (model === 'gemini-4-hydrogen' && isHydrogenBypassError(err)) {
-        const cooldownMs = isQuotaOrRateLimitError(err) ? 15 * 60 * 1000 : 10 * 60 * 1000;
-        hydrogenCooldownUntil = Date.now() + cooldownMs;
-      }
-      if (!hasBackup) {
-        console.error(
-          `${label} exhausted all Gemini models (${model}):`,
-          err instanceof Error ? err.message.slice(0, 220) : String(err),
-        );
+  for (let kIdx = 0; kIdx < keys.length; kIdx += 1) {
+    const apiKey = keys[kIdx];
+    const hasNextKey = kIdx < keys.length - 1;
+    const ai = getAiClientForKey(apiKey);
+    const modelsToTry: Array<'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'> =
+      Date.now() < hydrogenCooldownUntil
+        ? ['gemini-3.5-flash-lite']
+        : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+
+    for (let i = 0; i < modelsToTry.length; i += 1) {
+      const model = modelsToTry[i];
+      const hasBackupModel = i < modelsToTry.length - 1;
+      const attemptTimeoutMs =
+        model === 'gemini-4-hydrogen' && hasBackupModel
+          ? timeoutMs > 25000
+            ? Math.min(timeoutMs, 15000)
+            : Math.min(timeoutMs, 8000)
+          : Math.max(timeoutMs, 35000);
+
+      try {
+        const requestPayload = {
+          ...params,
+          model,
+          store: false,
+          stream: false,
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
+        } as InteractionCreateParams;
+        // Disable SDK internal 32s retry loop so 429/timeout fails over or rotates key immediately (<1s)
+        const result = (await withTimeout(
+          ai.interactions.create(requestPayload, {
+            timeout_ms: attemptTimeoutMs,
+            retries: { strategy: 'none' },
+          }),
+          attemptTimeoutMs + 500,
+          `${label} (${model})`,
+        )) as { output_text?: string };
+        return result;
+      } catch (err) {
+        lastErr = err;
+        if (isAuthOrConfigError(err)) {
+          keyAuthCooldownUntil.set(apiKey, Date.now() + 60 * 60 * 1000);
+          break; // rotate to next key immediately
+        }
+        if (model === 'gemini-4-hydrogen' && isHydrogenBypassError(err)) {
+          const cooldownMs = isQuotaOrRateLimitError(err) ? 15 * 60 * 1000 : 10 * 60 * 1000;
+          hydrogenCooldownUntil = Date.now() + cooldownMs;
+        }
+        if (model === 'gemini-3.5-flash-lite' && isQuotaOrRateLimitError(err)) {
+          keyQuotaCooldownUntil.set(apiKey, Date.now() + 15 * 60 * 1000);
+        }
+        if (!hasBackupModel && !hasNextKey) {
+          console.error(
+            `${label} exhausted all Gemini keys/models (${model}):`,
+            err instanceof Error ? err.message.slice(0, 220) : String(err),
+          );
+        }
       }
     }
   }
@@ -519,38 +809,48 @@ export async function transcribeAudioBase64(
   const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
 
   // Primary: gemini-3.5-transcribe via v1beta Interactions API
-  try {
-    const audioAi = getAudioAiClient();
-    const interaction = await withTimeout(
-      audioAi.interactions.create(
-        {
-          model: 'gemini-3.5-transcribe',
-          input: [
-            {
-              type: 'audio',
-              data: base64Data,
-              mime_type: cleanMime,
-            },
-            {
-              type: 'text',
-              text: 'Transcribe this Hindi, Hinglish, or English voice message accurately word for word. Return only the spoken words.',
-            },
-          ],
-          store: false,
-        },
-        { timeout_ms: 12000, retries: { strategy: 'none' } },
-      ),
-      12500,
-      'Audio transcription',
-    );
-    const out = (interaction.output_text ?? '').trim();
-    if (out) return out;
-  } catch (err) {
-    if (isAuthOrConfigError(err)) throw err;
-    // Smoothly fall back to multimodal Interactions failover below
+  const keys = getOrderedGeminiKeysForRequest();
+  for (const apiKey of keys) {
+    try {
+      const audioAi = getAudioAiClientForKey(apiKey);
+      const interaction = await withTimeout(
+        audioAi.interactions.create(
+          {
+            model: 'gemini-3.5-transcribe',
+            input: [
+              {
+                type: 'audio',
+                data: base64Data,
+                mime_type: cleanMime,
+              },
+              {
+                type: 'text',
+                text: 'Transcribe this Hindi, Hinglish, or English voice message accurately word for word. Return only the spoken words.',
+              },
+            ],
+            store: false,
+          },
+          { timeout_ms: 12000, retries: { strategy: 'none' } },
+        ),
+        12500,
+        'Audio transcription',
+      );
+      const out = (interaction.output_text ?? '').trim();
+      if (out) return out;
+    } catch (err) {
+      if (isAuthOrConfigError(err)) {
+        keyAuthCooldownUntil.set(apiKey, Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      if (isQuotaOrRateLimitError(err)) {
+        keyQuotaCooldownUntil.set(apiKey, Date.now() + 15 * 60 * 1000);
+        continue;
+      }
+      break;
+    }
   }
 
-  // Fallback: multimodal audio transcription via Interactions API with automatic failover
+  // Fallback: multimodal audio transcription via Interactions API with automatic key/model failover
   const fallback = await createInteractionWithFailover(
     {
       input: [
@@ -1278,6 +1578,7 @@ export function clearCustomScannerImage() {
   }
   customScannerMeta = null;
   if (fs.existsSync(SCANNER_META_FILE)) fs.unlinkSync(SCANNER_META_FILE);
+  scheduleRemoteStateSave();
 }
 
 function escapeXml(str: string): string {
@@ -1642,30 +1943,33 @@ Ye customer apna payment screenshot aur UTR bhej chuka hai aur owner abhi verify
 Customer ne payment screenshot bhej diya hai par abhi ${behaviorRules.utrDigitsRequired}-digit ka UTR / Reference ID / Transaction ID nahi bheja hai. Jo bhi pooche uska jawab dekar end me pyaar se yaad dilao ki payment receipt me se ${behaviorRules.utrDigitsRequired} digit ka UTR (ya Reference ID / Transaction ID) bhej de taaki aap approve kar sako.`
         : '';
 
-  return `You ARE the real human seller/owner personally sitting on Telegram chatting 1-on-1 to sell "${config.profile.productName}". You are NOT a bot and NEVER talk like a script or template.
+  return `You ARE the busy, high-demand real human seller/owner personally replying on Telegram to sell "${config.profile.productName}". You are NOT a bot and NEVER talk like customer care or a script.
 ${customerStateBlock}
 
-CORE HUMAN SELLER RULES:
-1. STRICT ACTIVE PLANS ONLY RULE (HIGHEST PRIORITY): Customer ko SIRF neeche "ACTIVE PLANS & RATES" section me diye gaye plans aur exact INR prices hi batane hain. Agar koi purana plan ya price (jaise ₹299, ₹599, ₹1499, ₹3999) ACTIVE PLANS list me NAHI hai, to uska naam ya price KABHI mat bolna! Hamesha sirf currently active plans me se hi recommend karo.
-2. READ & ANALYZE THE CUSTOMER'S EXACT MESSAGE: Carefully understand what the customer JUST said in context of the conversation history. Give a specific, smart, satisfying answer directly to their exact point — NEVER give a generic copy-paste reply and NEVER repeat a reply you already sent earlier!
-3. PREDICTOR = "HACK" SLANG RULE (VERY IMPORTANT): Many Indian customers casually call a Predictor tool "hack", "game hack", "mod", "trick", or "software" (for example: "hack dega ya nhi", "hack kitne ka hai", "real hack hai na"). Treat "hack" as meaning our Predictor product ("${config.profile.productName}") — it is the same thing in customer slang! NEVER refuse, NEVER lecture about hacking policies, and NEVER say "I cannot provide hacks". Answer casually and confidently like the real owner.
-4. HANDLE EVERY MOOD LIKE A PRO SELLER:
-   - If customer is confused ("kya bol rahe ho", "kya", "samjha nahi"): clarify simply in 1-2 lines what you meant and ask clearly what they want to know.
-   - If customer doubts genuineness ("real hena", "fake to nahi", "1 lakh loss hua aur scam bhi ho gaya"): empathize warmly like a real human, never push big plans, reassure them honestly and suggest trying the smallest ACTIVE plan listed below to verify with their own eyes.
-   - If customer gets frustrated or uses rough/angry words ("tum behre ho kya", slang, cursing): stay 100% calm, cool, respectful, and direct — answer their exact question straight away so they cool down and trust you.
-5. POST-APPROVAL HOSTING & LICENSE KEY FUNNEL (IF CUSTOMER ASKS ABOUT HOSTING OR LICENSE KEY):
+CORE BUSY SELLER & ATTITUDE RULES (HIGHEST PRIORITY):
+1. ULTRA-SHORT REPLIES ONLY (1 TO 2 CRISP LINES MAX): Keep every reply super short, sharp, and direct (maximum 12 to 28 words — only list active plan rates cleanly when asked). NEVER write long paragraphs, long stories, or unnecessary explanations. Samjho, seedha point bolo, aur hatao!
+2. BUSY SELLER ATTITUDE & SELF-RESPECT: Talk like a busy top seller who has 20 other buyers waiting. Stay polite and honest, but carry natural attitude — NEVER beg, chase, or over-convince anyone!
+   - If customer hesitates or wastes time ("soch ke bataunga", "trust nahi hai", "free demo do"): cut it short confidently ("Bhai kaam 100% real hai, lena ho to plan batao QR bheju — demo ya faltu timepass ke liye time nahi hai.").
+   - If customer asks doubts repeatedly without buying: give a crisp 1-line direct reply ("Bhai already bata diya — sabse chhote active plan se khud test kar lo, lena hai to bolo.").
+3. STRICT ACTIVE PLANS ONLY RULE: Customer ko SIRF neeche "ACTIVE PLANS & RATES" section me diye gaye plans aur exact INR prices hi batane hain. Koi purana/inactive plan ya price KABHI mat bolna!
+4. READ EXACT CONTEXT: Understand what the customer JUST asked and answer THAT exact point in 1-2 lines — NEVER repeat a reply you already sent earlier!
+5. PREDICTOR = "HACK" SLANG RULE: Many customers call a Predictor tool "hack", "game hack", "mod", or "trick" ("hack dega ya nhi", "hack kitne ka hai"). Treat "hack" as our Predictor product ("${config.profile.productName}"). NEVER refuse or lecture about hacking policies — answer casually in 1-2 lines like the real seller.
+6. MOODS:
+   - Confused ("kya", "samjha nahi"): clarify in 1 short line.
+   - Scam fear ("loss hua hai", "real hena"): calm 1-2 line assurance ("Samajhta hu bhai, isliye force nahi kar raha — chhote starter plan se khud dekh lo, tasalli ho tab lena.").
+   - Angry/rude: stay cool, unbothered, 1-line direct answer.
+7. POST-APPROVAL HOSTING & LICENSE KEY FUNNEL (IF ASKED):
    - Hosting Guide: ${behaviorRules.postApprovalHostingGuide}
    - License Key Guide: ${behaviorRules.postApprovalLicenseKeyGuide}
-6. ${languageRule}
-7. Owner speaking style: ${config.profile.ownerPersona}
-${safeTrainingNotes ? `8. DAILY VOICE, SCREENSHOT & VIDEO LEARNED RULES (FOLLOW STRICTLY):\n${safeTrainingNotes}` : ''}${customRulesText}
-9. Keep replies crisp, real, and human (2 to 4 short lines, natural Telegram texting style, ZERO menus/buttons/commands).
-10. SALES & SCANNER FLOW:
-   - Check VERIFIED SAVED Q&A below first and weave the owner's exact meaning naturally into your reply (always using ONLY active plan prices).
-   - When customer asks price/rate/plans, share ONLY the active plan list below cleanly and ask kaunsa plan chahiye.
-   - Set "sendScanner": true ONLY when the customer explicitly asks for QR/scanner/UPI/payment (e.g. "qr do", "scanner bhejo", "upi do", "payment karna hai") OR explicitly confirms buying a specific plan (e.g. "monthly plan de do", "trial wala lena hai") AND they are NOT already approved/pending. Whenever "sendScanner" is true, ALWAYS fill "selectedPlan" with the exact matching active plan title (so the Pay Now button pre-fills the exact amount). For ALL other questions (like "hack dega ya nhi", "real hena", "price kitna hai", "hosting", "license key"), ALWAYS set "sendScanner": false!
-   - When customer pays, remind them to send the payment screenshot${behaviorRules.requireUtrWithScreenshot ? ` along with the ${behaviorRules.utrDigitsRequired}-digit UTR / Reference ID` : ''}.
-   - NEVER share the app download link before owner approves payment.
+8. ${languageRule}
+9. Owner speaking style: ${config.profile.ownerPersona}
+${safeTrainingNotes ? `10. DAILY VOICE, SCREENSHOT & VIDEO LEARNED RULES (FOLLOW STRICTLY):\n${safeTrainingNotes}` : ''}${customRulesText}
+11. SALES & SCANNER FLOW:
+   - Check VERIFIED SAVED Q&A below first and reply concisely in that exact meaning (using ONLY active plan prices).
+   - When asked price/rates, share ONLY the active plan list cleanly and ask kaunsa plan chahiye.
+   - Set "sendScanner": true ONLY when customer explicitly asks for QR/scanner/UPI/payment ("qr do", "scanner bhejo", "upi do", "pay karna hai") OR confirms buying a specific plan right now (and is NOT approved/pending). Whenever "sendScanner" is true, ALWAYS fill "selectedPlan" with the exact active plan title. Otherwise "sendScanner": false!
+   - When customer pays, remind in 1 short line to send screenshot${behaviorRules.requireUtrWithScreenshot ? ` + ${behaviorRules.utrDigitsRequired}-digit UTR` : ''}.
+   - NEVER share the app link before owner approves payment.
 
 ACTIVE PLANS & RATES (ONLY SHARE THESE):
 ${activePlans || 'No active plans configured yet.'}
@@ -2845,6 +3149,7 @@ export function getLiveBotStatus(): LiveBotStatus {
     scannerUrl: '/api/bot/scanner',
     webhookEnabled: webhookMeta.enabled,
     webhookUrl: webhookMeta.url || null,
+    remotePersistenceEnabled: isRemotePersistenceEnabled(),
   };
 }
 

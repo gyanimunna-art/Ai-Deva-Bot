@@ -27,6 +27,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { DEFAULT_BOT_CONFIG } from '../data/defaultBotConfig.ts';
 import type {
+  BotBehaviorRules,
   BotConfigPayload,
   BotProfile,
   CustomerDoubt,
@@ -135,12 +136,14 @@ function formatTimestamp(ts: unknown): string {
 export async function loadOwnerBotWorkspace(uid: string): Promise<{
   config: BotConfigPayload | null;
   leads: CustomerLead[];
+  behaviorRules: BotBehaviorRules | null;
+  customScannerDataUrl: string;
 }> {
   const profilePath = `botProfiles/${uid}`;
   try {
     const profileSnap = await getDoc(doc(db, 'botProfiles', uid));
     if (!profileSnap.exists()) {
-      return { config: null, leads: [] };
+      return { config: null, leads: [], behaviorRules: null, customScannerDataUrl: '' };
     }
 
     const pData = profileSnap.data();
@@ -224,12 +227,105 @@ export async function loadOwnerBotWorkspace(uid: string): Promise<{
       };
     });
 
+    let loadedRules: BotBehaviorRules | null = null;
+    let customScannerDataUrl = '';
+    try {
+      const settingsSnap = await getDoc(doc(db, 'botProfiles', uid, 'settings', 'default'));
+      if (settingsSnap.exists()) {
+        const sData = settingsSnap.data();
+        loadedRules = {
+          singlePendingRequestOnly: Boolean(sData.singlePendingRequestOnly ?? true),
+          requireUtrWithScreenshot: Boolean(sData.requireUtrWithScreenshot ?? true),
+          autoReadScreenshotUtr: Boolean(sData.autoReadScreenshotUtr ?? true),
+          utrDigitsRequired: Math.max(8, Math.min(20, Math.trunc(Number(sData.utrDigitsRequired ?? 12)))),
+          trackApprovedCustomers: Boolean(sData.trackApprovedCustomers ?? true),
+          antiTimepassGuard: Boolean(sData.antiTimepassGuard ?? true),
+          qrFollowUpEnabled: Boolean(sData.qrFollowUpEnabled ?? true),
+          qrFollowUpDelayMinutes: Math.max(1, Math.min(1440, Math.trunc(Number(sData.qrFollowUpDelayMinutes ?? 30)))),
+          postApprovalHostingGuide: String(sData.postApprovalHostingGuide ?? ''),
+          postApprovalLicenseKeyGuide: String(sData.postApprovalLicenseKeyGuide ?? ''),
+          customWorkflowRules: Array.isArray(sData.customWorkflowRules)
+            ? sData.customWorkflowRules.map(String)
+            : [],
+        };
+        if (typeof sData.customScannerDataUrl === 'string' && sData.customScannerDataUrl.startsWith('data:image/')) {
+          customScannerDataUrl = sData.customScannerDataUrl;
+        }
+      }
+    } catch {
+      // ignore if settings doc not yet created
+    }
+
     return {
       config: { profile, plans, doubts },
       leads,
+      behaviorRules: loadedRules,
+      customScannerDataUrl,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, profilePath);
+  }
+}
+
+export async function saveOwnerBotSettings(
+  uid: string,
+  rules: BotBehaviorRules,
+  customScannerDataUrl?: string | null,
+): Promise<void> {
+  const settingsPath = `botProfiles/${uid}/settings/default`;
+  try {
+    const profileSnap = await getDoc(doc(db, 'botProfiles', uid));
+    if (!profileSnap.exists()) return;
+
+    const settingsRef = doc(db, 'botProfiles', uid, 'settings', 'default');
+    const existingSnap = await getDoc(settingsRef);
+
+    let nextScanner = existingSnap.exists()
+      ? String(existingSnap.data().customScannerDataUrl ?? '')
+      : '';
+    if (typeof customScannerDataUrl === 'string') {
+      if (customScannerDataUrl === '') {
+        nextScanner = '';
+      } else if (customScannerDataUrl.startsWith('data:image/') && customScannerDataUrl.length <= 440000) {
+        nextScanner = customScannerDataUrl;
+      }
+    }
+
+    const cleanCustomRules = (rules.customWorkflowRules ?? [])
+      .map((r) => clampString(String(r), 300))
+      .filter(Boolean)
+      .slice(0, 25);
+
+    const payload = {
+      singlePendingRequestOnly: Boolean(rules.singlePendingRequestOnly),
+      requireUtrWithScreenshot: Boolean(rules.requireUtrWithScreenshot),
+      autoReadScreenshotUtr: Boolean(rules.autoReadScreenshotUtr),
+      utrDigitsRequired: Math.max(8, Math.min(20, Math.trunc(Number(rules.utrDigitsRequired) || 12))),
+      trackApprovedCustomers: Boolean(rules.trackApprovedCustomers),
+      antiTimepassGuard: Boolean(rules.antiTimepassGuard),
+      qrFollowUpEnabled: Boolean(rules.qrFollowUpEnabled),
+      qrFollowUpDelayMinutes: Math.max(
+        1,
+        Math.min(1440, Math.trunc(Number(rules.qrFollowUpDelayMinutes) || 30)),
+      ),
+      postApprovalHostingGuide: clampString(rules.postApprovalHostingGuide ?? '', 2000, ''),
+      postApprovalLicenseKeyGuide: clampString(rules.postApprovalLicenseKeyGuide ?? '', 2000, ''),
+      customWorkflowRules: cleanCustomRules,
+      customScannerDataUrl: nextScanner,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingSnap.exists()) {
+      await updateDoc(settingsRef, payload);
+    } else {
+      await setDoc(settingsRef, {
+        ownerId: uid,
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, settingsPath);
   }
 }
 

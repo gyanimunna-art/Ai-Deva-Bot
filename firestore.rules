@@ -195,6 +195,58 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidBotSettings(data, ownerId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'singlePendingRequestOnly',
+        'requireUtrWithScreenshot',
+        'autoReadScreenshotUtr',
+        'utrDigitsRequired',
+        'trackApprovedCustomers',
+        'antiTimepassGuard',
+        'qrFollowUpEnabled',
+        'qrFollowUpDelayMinutes',
+        'postApprovalHostingGuide',
+        'postApprovalLicenseKeyGuide',
+        'customWorkflowRules',
+        'customScannerDataUrl',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'singlePendingRequestOnly',
+        'requireUtrWithScreenshot',
+        'autoReadScreenshotUtr',
+        'utrDigitsRequired',
+        'trackApprovedCustomers',
+        'antiTimepassGuard',
+        'qrFollowUpEnabled',
+        'qrFollowUpDelayMinutes',
+        'postApprovalHostingGuide',
+        'postApprovalLicenseKeyGuide',
+        'customWorkflowRules',
+        'customScannerDataUrl',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == ownerId
+      && data.singlePendingRequestOnly is bool
+      && data.requireUtrWithScreenshot is bool
+      && data.autoReadScreenshotUtr is bool
+      && data.utrDigitsRequired is int && data.utrDigitsRequired >= 8 && data.utrDigitsRequired <= 20
+      && data.trackApprovedCustomers is bool
+      && data.antiTimepassGuard is bool
+      && data.qrFollowUpEnabled is bool
+      && data.qrFollowUpDelayMinutes is int && data.qrFollowUpDelayMinutes >= 1 && data.qrFollowUpDelayMinutes <= 1440
+      && data.postApprovalHostingGuide is string && data.postApprovalHostingGuide.size() <= 2000
+      && data.postApprovalLicenseKeyGuide is string && data.postApprovalLicenseKeyGuide.size() <= 2000
+      && data.customWorkflowRules is list && data.customWorkflowRules.size() <= 25 && (data.customWorkflowRules.size() == 0 || (data.customWorkflowRules[0] is string && data.customWorkflowRules[0].size() <= 300))
+      && data.customScannerDataUrl is string && data.customScannerDataUrl.size() <= 450000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     function hasParentProfile(ownerId) {
       return exists(/databases/$(database)/documents/botProfiles/$(ownerId))
         && get(/databases/$(database)/documents/botProfiles/$(ownerId)).data.ownerId == request.auth.uid;
@@ -317,6 +369,42 @@ service cloud.firestore {
             || incoming().diff(existing()).affectedKeys().hasOnly(['interestedPlan', 'status', 'lastMessage', 'messageCount', 'updatedAt'])
           );
         allow delete: if isValidId(ownerId) && isValidId(leadId) && isOwner(ownerId) && hasParentProfile(ownerId);
+      }
+
+      match /settings/{settingId} {
+        allow get: if isValidId(ownerId) && isValidId(settingId) && isOwner(ownerId) && hasParentProfile(ownerId);
+        allow list: if isOwner(ownerId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(ownerId)
+          && isValidId(settingId)
+          && isOwner(ownerId)
+          && isValidBotSettings(incoming(), ownerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId);
+        allow update: if isValidId(ownerId)
+          && isValidId(settingId)
+          && isOwner(ownerId)
+          && isValidBotSettings(incoming(), ownerId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasParentProfile(ownerId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'singlePendingRequestOnly',
+            'requireUtrWithScreenshot',
+            'autoReadScreenshotUtr',
+            'utrDigitsRequired',
+            'trackApprovedCustomers',
+            'antiTimepassGuard',
+            'qrFollowUpEnabled',
+            'qrFollowUpDelayMinutes',
+            'postApprovalHostingGuide',
+            'postApprovalLicenseKeyGuide',
+            'customWorkflowRules',
+            'customScannerDataUrl',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(ownerId) && isValidId(settingId) && isOwner(ownerId) && hasParentProfile(ownerId);
       }
     }
   }

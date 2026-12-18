@@ -282,6 +282,86 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "BotSettings": {
+      "title": "BotSettings",
+      "description": "Persisted live bot workflow behavior rules and custom UPI QR scanner image.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "singlePendingRequestOnly": {
+          "type": "boolean"
+        },
+        "requireUtrWithScreenshot": {
+          "type": "boolean"
+        },
+        "autoReadScreenshotUtr": {
+          "type": "boolean"
+        },
+        "utrDigitsRequired": {
+          "type": "integer"
+        },
+        "trackApprovedCustomers": {
+          "type": "boolean"
+        },
+        "antiTimepassGuard": {
+          "type": "boolean"
+        },
+        "qrFollowUpEnabled": {
+          "type": "boolean"
+        },
+        "qrFollowUpDelayMinutes": {
+          "type": "integer"
+        },
+        "postApprovalHostingGuide": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "postApprovalLicenseKeyGuide": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "customWorkflowRules": {
+          "type": "array"
+        },
+        "customScannerDataUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 450000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "singlePendingRequestOnly",
+        "requireUtrWithScreenshot",
+        "autoReadScreenshotUtr",
+        "utrDigitsRequired",
+        "trackApprovedCustomers",
+        "antiTimepassGuard",
+        "qrFollowUpEnabled",
+        "qrFollowUpDelayMinutes",
+        "postApprovalHostingGuide",
+        "postApprovalLicenseKeyGuide",
+        "customWorkflowRules",
+        "customScannerDataUrl",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -300,6 +380,10 @@
     "/botProfiles/{ownerId}/leads/{leadId}": {
       "schema": { "$ref": "#/entities/CustomerLead" },
       "description": "Stores customer inquiries and buying intent records captured from chat sessions."
+    },
+    "/botProfiles/{ownerId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/BotSettings" },
+      "description": "Stores live bot behavior rules and custom QR scanner backup so redeploys never lose setup."
     }
   }
 }

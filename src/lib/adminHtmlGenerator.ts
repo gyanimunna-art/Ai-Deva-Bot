@@ -444,11 +444,17 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
     <!-- TAB 1: PAYMENT APPROVALS -->
     <section id="tab-approvals">
-      <div class="seg-bar">
-        <button type="button" class="seg-btn active" onclick="setPayFilter('pending', this)">Pending</button>
-        <button type="button" class="seg-btn" onclick="setPayFilter('approved', this)">Approved</button>
-        <button type="button" class="seg-btn" onclick="setPayFilter('rejected', this)">Rejected</button>
-        <button type="button" class="seg-btn" onclick="setPayFilter('all', this)">All Requests</button>
+      <div class="row-between" style="margin-bottom:12px;gap:8px;flex-wrap:wrap;">
+        <div class="seg-bar" style="margin-bottom:0;flex:1;min-width:220px;">
+          <button type="button" class="seg-btn active" onclick="setPayFilter('pending', this)">Pending</button>
+          <button type="button" class="seg-btn" onclick="setPayFilter('approved', this)">Approved</button>
+          <button type="button" class="seg-btn" onclick="setPayFilter('rejected', this)">Rejected</button>
+          <button type="button" class="seg-btn" onclick="setPayFilter('all', this)">All Requests</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="refreshAll(true)">Refresh</button>
+          <button type="button" class="btn btn-red btn-sm" id="clearPayHistBtn" onclick="clearPayHistory()" title="Approved aur Rejected history hatayein (Pending safe rahega)">Clear History</button>
+        </div>
       </div>
       <div id="paymentsList"></div>
     </section>
@@ -754,6 +760,24 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           <button type="button" class="btn btn-green btn-block" onclick="enableWebhookHere()">Enable 24/7 Webhook on This URL</button>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Zero-Wipe Backup &amp; Auto-Restore</h2>
+            <p class="card-sub">Agar Render API key change ya redeploy par server reset ho, to aapke Plans, QR Scanner, Doubts &amp; Training phone backup se turant restore ho jate hain.</p>
+          </div>
+        </div>
+        <div id="backupStatusBox" style="font-size: 12px; color: var(--muted); margin-bottom: 12px; line-height: 1.6;">Checking backup...</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <button type="button" class="btn btn-primary btn-block" onclick="restoreSnapshotToServer(false)">Restore Saved Backup to Server Now</button>
+          <div class="grid-2">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="downloadBackupFile()">Download Backup (.json)</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('importBackupInput').click()">Import Backup File</button>
+          </div>
+          <input type="file" id="importBackupInput" class="hidden" accept=".json,application/json" onchange="importBackupFile(this)" />
+        </div>
+      </div>
     </section>
   </main>
 
@@ -793,6 +817,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
   <script>
     const DEFAULT_SERVER_URL = ${JSON.stringify(safeDefaultUrl)};
     const STORAGE_URL_KEY = 'predictor_admin_server_url_v1';
+    const STORAGE_SNAPSHOT_KEY = 'predictor_admin_snapshot_v1';
 
     let SERVER_URL = '';
     if (localStorage.getItem(STORAGE_URL_KEY)) {
@@ -822,7 +847,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       simMessages: [],
       soundOn: true,
       knownPendingIds: new Set(),
-      firstLoadDone: false
+      firstLoadDone: false,
+      cachedScannerDataUrl: null,
+      autoRestoreAttempted: false
     };
 
     function esc(s) {
@@ -953,7 +980,33 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       }
     }
 
+    async function clearPayHistory() {
+      const doneCount = state.payments.filter(p => p.status !== 'pending').length;
+      if (!doneCount) {
+        showToast('Koi completed (Approved/Rejected) history nahi hai.');
+        return;
+      }
+      const btn = document.getElementById('clearPayHistBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/bot/payments/clear-history', { method: 'POST', body: '{}' });
+        if (Array.isArray(res.payments)) state.payments = res.payments;
+        updateKpis();
+        renderPayments();
+        showToast((res.removedCount || doneCount) + ' completed history clear ho gayi (Pending safe hain).');
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function renderPayments() {
+      const clearBtn = document.getElementById('clearPayHistBtn');
+      if (clearBtn) {
+        const hasDone = state.payments.some(p => p.status !== 'pending');
+        clearBtn.disabled = !hasDone;
+      }
       const box = document.getElementById('paymentsList');
       const items = state.payments.filter(p => state.payFilter === 'all' || p.status === state.payFilter);
       if (!items.length) {
@@ -1396,10 +1449,13 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const r = new FileReader();
       r.onload = async () => {
         if (typeof r.result !== 'string') return;
+        const rawUrl = r.result;
         try {
-          await api('/api/bot/scanner', { method: 'POST', body: JSON.stringify({ dataUrl: r.result }) });
+          await api('/api/bot/scanner', { method: 'POST', body: JSON.stringify({ dataUrl: rawUrl }) });
+          state.cachedScannerDataUrl = await compactImageForLocalCache(rawUrl);
+          saveLocalSnapshot();
           document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
-          showToast('Custom QR Scanner uploaded & live!');
+          showToast('Custom QR Scanner uploaded & phone backup me save ho gaya!');
         } catch (err) { showToast(err.message); }
       };
       r.readAsDataURL(f);
@@ -1408,6 +1464,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     async function resetScannerImage() {
       try {
         await api('/api/bot/scanner', { method: 'DELETE' });
+        state.cachedScannerDataUrl = '';
+        saveLocalSnapshot();
         document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
         showToast('QR Scanner reset to default UPI.');
       } catch (err) { showToast(err.message); }
@@ -1528,6 +1586,149 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       } catch (err) { showToast(err.message); }
     }
 
+    function loadLocalSnapshot() {
+      try {
+        const raw = localStorage.getItem(STORAGE_SNAPSHOT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch (e) { return null; }
+    }
+
+    async function compactImageForLocalCache(dataUrl) {
+      if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return '';
+      if (dataUrl.length <= 450000) return dataUrl;
+      return await new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const maxDim = 760;
+            const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(120, Math.round(img.width * scale));
+            canvas.height = Math.max(120, Math.round(img.height * scale));
+            const ctx = canvas.getContext('2d');
+            if (!ctx) { resolve(''); return; }
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.84));
+          } catch (e) { resolve(''); }
+        };
+        img.onerror = () => resolve('');
+        img.src = dataUrl;
+      });
+    }
+
+    function saveLocalSnapshot() {
+      if (!state.config || !state.config.profile) return;
+      const prev = loadLocalSnapshot() || {};
+      const scannerToKeep = state.cachedScannerDataUrl !== null
+        ? state.cachedScannerDataUrl
+        : (prev.customScannerDataUrl || '');
+      const snap = {
+        version: 1,
+        savedAt: new Date().toISOString(),
+        config: state.config,
+        behaviorRules: state.behaviorRules || prev.behaviorRules || null,
+        customScannerDataUrl: scannerToKeep,
+        webhookUrl: (state.status && state.status.webhookUrl) || prev.webhookUrl || ''
+      };
+      try {
+        localStorage.setItem(STORAGE_SNAPSHOT_KEY, JSON.stringify(snap));
+      } catch (e) {
+        try {
+          snap.customScannerDataUrl = '';
+          localStorage.setItem(STORAGE_SNAPSHOT_KEY, JSON.stringify(snap));
+        } catch (err2) {}
+      }
+      renderBackupStatus();
+    }
+
+    function renderBackupStatus() {
+      const box = document.getElementById('backupStatusBox');
+      if (!box) return;
+      const snap = loadLocalSnapshot();
+      const cloudActive = Boolean(state.status && state.status.remotePersistenceEnabled);
+      const snapPlans = snap && snap.config && Array.isArray(snap.config.plans) ? snap.config.plans.length : 0;
+      const hasQr = Boolean(snap && snap.customScannerDataUrl);
+      box.innerHTML =
+        '<div>Upstash Cloud Sync: <strong style="color:' + (cloudActive ? 'var(--green)' : 'var(--amber)') + '">' + (cloudActive ? 'ACTIVE (Server Auto-Boot Sync)' : 'Not Set (Using Phone Auto-Restore)') + '</strong></div>' +
+        '<div>Phone Local Snapshot: <strong style="color:' + (snap ? 'var(--green)' : 'var(--muted)') + '">' +
+        (snap ? ('Saved (' + snapPlans + ' Plans' + (hasQr ? ' + Custom QR' : '') + ' · ' + fmtTime(snap.savedAt) + ')') : 'Waiting for first sync...') +
+        '</strong></div>';
+    }
+
+    async function restoreSnapshotToServer(isAuto) {
+      const snap = loadLocalSnapshot();
+      if (!snap || !snap.config || !snap.config.profile) {
+        if (!isAuto) showToast('Phone me abhi koi saved backup nahi mila.');
+        return false;
+      }
+      try {
+        await api('/api/bot/restore', {
+          method: 'POST',
+          body: JSON.stringify({
+            config: snap.config,
+            behaviorRules: snap.behaviorRules,
+            customScannerDataUrl: snap.customScannerDataUrl || ''
+          })
+        });
+        showToast(isAuto ? 'Server restart hua tha — Plans, Training & QR automatic restore ho gaye!' : 'Saved backup server par restore ho gaya!');
+        await refreshAll(false);
+        return true;
+      } catch (err) {
+        if (!isAuto) showToast(err.message);
+        return false;
+      }
+    }
+
+    async function downloadBackupFile() {
+      try {
+        const bk = await api('/api/bot/backup');
+        const blob = new Blob([JSON.stringify(bk, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'predictor_bot_backup_' + new Date().toISOString().slice(0, 10) + '.json';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+        showToast('Backup file download ho gayi!');
+      } catch (err) { showToast(err.message); }
+    }
+
+    function importBackupFile(input) {
+      const f = input.files && input.files[0];
+      input.value = '';
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = async () => {
+        try {
+          const parsed = JSON.parse(String(r.result || '{}'));
+          if (!parsed || !parsed.config || !parsed.config.profile) {
+            throw new Error('Invalid backup JSON file.');
+          }
+          await api('/api/bot/restore', {
+            method: 'POST',
+            body: JSON.stringify({
+              config: parsed.config,
+              behaviorRules: parsed.behaviorRules || null,
+              customScannerDataUrl: parsed.customScannerDataUrl || ''
+            })
+          });
+          if (parsed.customScannerDataUrl) {
+            state.cachedScannerDataUrl = await compactImageForLocalCache(parsed.customScannerDataUrl);
+          }
+          state.config = parsed.config;
+          state.behaviorRules = parsed.behaviorRules || state.behaviorRules;
+          saveLocalSnapshot();
+          showToast('Backup file server par restore ho gayi!');
+          await refreshAll(false);
+        } catch (err) { showToast(err.message); }
+      };
+      r.readAsText(f);
+    }
+
     function renderServerHealth() {
       const box = document.getElementById('serverHealthBox');
       const dot = document.getElementById('connDot');
@@ -1536,6 +1737,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         dot.className = 'conn-dot offline';
         connText.textContent = 'Offline / Check Server URL';
         box.innerHTML = '<span style="color:var(--red);font-weight:700;">Server connect nahi ho raha.</span> Upar sahi Render URL daalkar Connect dabayein.';
+        renderBackupStatus();
         return;
       }
       dot.className = 'conn-dot online';
@@ -1547,6 +1749,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         '<div>Handled Messages: <strong class="mono">' + esc(String(state.status.handledTelegramMessages || 0)) + '</strong></div>' +
         (state.status.lastError ? '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--red-dim);color:#fca5a5;font-size:12px;">Notice: ' + esc(state.status.lastError) + '</div>' : '') +
         (state.status.webhookUrl ? '<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
+      renderBackupStatus();
     }
 
     function updateKpis() {
@@ -1589,6 +1792,16 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         ]);
         state.health = health;
         state.status = status;
+
+        if (!status.syncedAt && !status.hasCustomScanner && !state.autoRestoreAttempted) {
+          state.autoRestoreAttempted = true;
+          const snap = loadLocalSnapshot();
+          if (snap && snap.config && snap.config.profile) {
+            const restored = await restoreSnapshotToServer(true);
+            if (restored) return;
+          }
+        }
+
         state.payments = pays.payments || [];
         state.leads = leads.leads || [];
         state.broadcasts = bcs.broadcasts || [];
@@ -1601,6 +1814,23 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           state.config = cfg;
           populateConfigForm();
         }
+
+        if (status.syncedAt) {
+          const existingSnap = loadLocalSnapshot();
+          if (status.hasCustomScanner && state.cachedScannerDataUrl === null && !(existingSnap && existingSnap.customScannerDataUrl)) {
+            api('/api/bot/backup').then(async (bk) => {
+              if (bk && bk.customScannerDataUrl) {
+                state.cachedScannerDataUrl = await compactImageForLocalCache(bk.customScannerDataUrl);
+                saveLocalSnapshot();
+              }
+            }).catch(() => {});
+          } else {
+            saveLocalSnapshot();
+          }
+        } else {
+          renderBackupStatus();
+        }
+
         updateKpis();
         renderPayments();
         renderLeads();
@@ -1617,6 +1847,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
     document.getElementById('serverUrlInput').value = SERVER_URL || '';
     renderSimFeed();
+    renderBackupStatus();
     refreshAll(false);
     setInterval(() => refreshAll(false), 12000);
   </script>

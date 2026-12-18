@@ -32,6 +32,7 @@ import {
   loadOwnerBotWorkspace,
   saveLeadToFirestore,
   saveOwnerBotConfig,
+  saveOwnerBotSettings,
   signInWithGoogle,
   signOutUser,
   updateLeadStatusInFirestore,
@@ -118,7 +119,43 @@ function StudioWorkspace() {
   const removedDoubtIdsRef = useRef<string[]>([]);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
+  const behaviorRulesRef = useRef<BotBehaviorRules>(DEFAULT_BEHAVIOR_RULES);
+  behaviorRulesRef.current = behaviorRules;
   const syncedLeadSignaturesRef = useRef<Map<string, string>>(new Map());
+
+  const compressQrForCloud = useCallback(async (dataUrl: string): Promise<string> => {
+    if (!dataUrl.startsWith('data:image/')) return '';
+    if (dataUrl.length <= 420000) return dataUrl;
+    return await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 760;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(120, Math.round(img.width * scale));
+          canvas.height = Math.max(120, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve('');
+            return;
+          }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          let out = canvas.toDataURL('image/jpeg', 0.85);
+          if (out.length > 420000) {
+            out = canvas.toDataURL('image/jpeg', 0.65);
+          }
+          resolve(out.length <= 440000 ? out : '');
+        } catch {
+          resolve('');
+        }
+      };
+      img.onerror = () => resolve('');
+      img.src = dataUrl;
+    });
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -258,9 +295,8 @@ function StudioWorkspace() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(workspace.config),
             });
-            await fetchServerStatus();
           } else {
-            // Ensure botProfiles/{uid} exists on first sign-in so Telegram leads sync to cloud immediately
+            // Ensure botProfiles/{uid} exists on first sign-in so Telegram leads & settings sync to cloud immediately
             const cfgRes = await fetch('/api/bot/config');
             if (cfgRes.ok) {
               const serverCfg = (await cfgRes.json()) as BotConfigPayload;
@@ -269,6 +305,42 @@ function StudioWorkspace() {
               }
             }
           }
+
+          if (workspace.behaviorRules) {
+            const mergedRules = { ...DEFAULT_BEHAVIOR_RULES, ...workspace.behaviorRules };
+            setBehaviorRules(mergedRules);
+            await fetch('/api/bot/behavior', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(mergedRules),
+            }).catch(() => {});
+          }
+
+          if (workspace.customScannerDataUrl) {
+            await fetch('/api/bot/scanner', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ dataUrl: workspace.customScannerDataUrl }),
+            }).catch(() => {});
+            setScannerVersion((v) => v + 1);
+          } else if (!workspace.behaviorRules) {
+            // Save initial behavior rules + any active custom scanner into cloud settings/default
+            let currentScanner = '';
+            try {
+              const bkRes = await fetch('/api/bot/backup');
+              if (bkRes.ok) {
+                const bkData = (await bkRes.json()) as { customScannerDataUrl?: string };
+                if (bkData.customScannerDataUrl) {
+                  currentScanner = await compressQrForCloud(bkData.customScannerDataUrl);
+                }
+              }
+            } catch {
+              // ignore
+            }
+            await saveOwnerBotSettings(nextUser.uid, behaviorRulesRef.current, currentScanner).catch(() => {});
+          }
+
+          await fetchServerStatus();
 
           if (workspace.leads.length > 0) {
             for (const l of workspace.leads) {
@@ -304,7 +376,7 @@ function StudioWorkspace() {
       }
     });
     return unsubscribe;
-  }, [fetchRuntimeLeads, fetchServerStatus]);
+  }, [compressQrForCloud, fetchRuntimeLeads, fetchServerStatus]);
 
   useEffect(() => {
     if (activeTab !== 'leads' && activeTab !== 'approvals' && activeTab !== 'broadcast') {
@@ -387,7 +459,11 @@ function StudioWorkspace() {
       if (!res.ok || !data.rules) {
         throw new Error('Could not update bot behavior rules.');
       }
-      setBehaviorRules({ ...DEFAULT_BEHAVIOR_RULES, ...data.rules });
+      const nextRules = { ...DEFAULT_BEHAVIOR_RULES, ...data.rules };
+      setBehaviorRules(nextRules);
+      if (userRef.current) {
+        void saveOwnerBotSettings(userRef.current.uid, nextRules).catch(() => {});
+      }
       showToast('Live bot function rules updated & active!');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Behavior update failed.');
@@ -420,7 +496,11 @@ function StudioWorkspace() {
     }
 
     if (result.updatedRules) {
-      setBehaviorRules({ ...DEFAULT_BEHAVIOR_RULES, ...result.updatedRules });
+      const nextRules = { ...DEFAULT_BEHAVIOR_RULES, ...result.updatedRules };
+      setBehaviorRules(nextRules);
+      if (userRef.current) {
+        void saveOwnerBotSettings(userRef.current.uid, nextRules).catch(() => {});
+      }
     }
 
     if (result.log) {
@@ -448,6 +528,12 @@ function StudioWorkspace() {
       showToast(data.error || 'Scanner upload failed.');
       return;
     }
+    if (userRef.current) {
+      const compactQr = await compressQrForCloud(dataUrl);
+      if (compactQr) {
+        void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, compactQr).catch(() => {});
+      }
+    }
     setScannerVersion((v) => v + 1);
     await fetchServerStatus();
     showToast('Custom UPI QR Scanner uploaded.');
@@ -455,6 +541,9 @@ function StudioWorkspace() {
 
   async function handleResetScanner() {
     await fetch('/api/bot/scanner', { method: 'DELETE' });
+    if (userRef.current) {
+      void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, '').catch(() => {});
+    }
     setScannerVersion((v) => v + 1);
     await fetchServerStatus();
     showToast('Scanner reset to default UPI preview.');
@@ -568,6 +657,32 @@ function StudioWorkspace() {
         : 'Rejected — customer ko screenshot dobara bhejne ko bol diya.',
     );
     return { deliveryTurn: data.deliveryTurn };
+  }
+
+  async function handleClearPaymentHistory() {
+    try {
+      const res = await fetch('/api/bot/payments/clear-history', { method: 'POST' });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        removedCount?: number;
+        payments?: PaymentApprovalRequest[];
+        error?: string;
+      };
+      if (!res.ok) {
+        showToast(data.error || 'History clear failed.');
+        return;
+      }
+      if (Array.isArray(data.payments)) {
+        setPayments(data.payments);
+      }
+      showToast(
+        data.removedCount
+          ? `${data.removedCount} completed request clear ho gayi (Pending safe hain).`
+          : 'Koi completed history nahi thi.',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'History clear failed.');
+    }
   }
 
   async function handleUpdateLeadStatus(leadId: string, status: LeadStatus) {
@@ -813,6 +928,7 @@ function StudioWorkspace() {
               payments={payments}
               loading={paymentsLoading}
               onRefresh={() => void fetchPayments()}
+              onClearHistory={handleClearPaymentHistory}
               onReview={async (id, decision) => {
                 await handleReviewPayment(id, decision);
               }}
