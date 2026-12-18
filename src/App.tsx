@@ -157,6 +157,64 @@ function StudioWorkspace() {
     });
   }, []);
 
+  const STUDIO_SNAPSHOT_KEY = 'predictor_studio_snapshot_v1';
+  const scannerBackupRef = useRef<string | null>(null);
+
+  const loadStudioSnapshot = useCallback((): {
+    config?: BotConfigPayload;
+    behaviorRules?: BotBehaviorRules | null;
+    customScannerDataUrl?: string;
+    savedAt?: string;
+  } | null => {
+    try {
+      const raw = window.localStorage.getItem(STUDIO_SNAPSHOT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      return parsed && typeof parsed === 'object' ? (parsed as never) : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const saveStudioSnapshot = useCallback(
+    (
+      nextCfg: BotConfigPayload,
+      nextRules?: BotBehaviorRules | null,
+      nextScanner?: string | null,
+    ) => {
+      try {
+        const prev = loadStudioSnapshot();
+        const scannerVal =
+          typeof nextScanner === 'string'
+            ? nextScanner
+            : scannerBackupRef.current !== null
+              ? scannerBackupRef.current
+              : prev?.customScannerDataUrl || '';
+        if (typeof nextScanner === 'string') {
+          scannerBackupRef.current = nextScanner;
+        }
+        const snap = {
+          version: 1,
+          savedAt: new Date().toISOString(),
+          config: nextCfg,
+          behaviorRules: nextRules ?? prev?.behaviorRules ?? behaviorRulesRef.current,
+          customScannerDataUrl: scannerVal,
+        };
+        try {
+          window.localStorage.setItem(STUDIO_SNAPSHOT_KEY, JSON.stringify(snap));
+        } catch {
+          window.localStorage.setItem(
+            STUDIO_SNAPSHOT_KEY,
+            JSON.stringify({ ...snap, customScannerDataUrl: '' }),
+          );
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    },
+    [loadStudioSnapshot],
+  );
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => {
@@ -241,24 +299,55 @@ function StudioWorkspace() {
   useEffect(() => {
     const boot = async () => {
       try {
+        const initialStatusRes = await fetch('/api/bot/status').catch(() => null);
+        const initialStatus = initialStatusRes?.ok
+          ? ((await initialStatusRes.json()) as LiveBotStatus)
+          : null;
+
+        if (initialStatus && !initialStatus.syncedAt && !initialStatus.hasCustomScanner) {
+          const snap = loadStudioSnapshot();
+          if (snap?.config?.profile) {
+            const restoreRes = await fetch('/api/bot/restore', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                config: snap.config,
+                behaviorRules: snap.behaviorRules ?? null,
+                customScannerDataUrl: snap.customScannerDataUrl || '',
+              }),
+            }).catch(() => null);
+            if (restoreRes?.ok) {
+              setScannerVersion((v) => v + 1);
+              showToast('Server restart hua tha — Plans, QR & Training automatic restore ho gaye!');
+            }
+          }
+        }
+
         const [cfgRes, statusRes, logsRes, behaviorRes] = await Promise.all([
           fetch('/api/bot/config'),
           fetch('/api/bot/status'),
           fetch('/api/bot/training-logs'),
           fetch('/api/bot/behavior'),
         ]);
+
+        let latestCfg: BotConfigPayload | null = null;
+        let latestRules: BotBehaviorRules | null = null;
+        let latestStatus: LiveBotStatus | null = null;
+
         if (cfgRes.ok) {
           const serverCfg = (await cfgRes.json()) as BotConfigPayload;
           if (serverCfg?.profile) {
-            setConfig({
+            latestCfg = {
               profile: { ...DEFAULT_BOT_CONFIG.profile, ...serverCfg.profile },
               plans: serverCfg.plans,
               doubts: serverCfg.doubts,
-            });
+            };
+            setConfig(latestCfg);
           }
         }
         if (statusRes.ok) {
-          setBotStatus((await statusRes.json()) as LiveBotStatus);
+          latestStatus = (await statusRes.json()) as LiveBotStatus;
+          setBotStatus(latestStatus);
         }
         if (logsRes.ok) {
           const logsData = (await logsRes.json()) as { logs?: TrainingSessionLog[] };
@@ -269,7 +358,25 @@ function StudioWorkspace() {
         if (behaviorRes.ok) {
           const bData = (await behaviorRes.json()) as { rules?: BotBehaviorRules };
           if (bData.rules) {
-            setBehaviorRules({ ...DEFAULT_BEHAVIOR_RULES, ...bData.rules });
+            latestRules = { ...DEFAULT_BEHAVIOR_RULES, ...bData.rules };
+            setBehaviorRules(latestRules);
+          }
+        }
+
+        if (latestCfg && latestStatus?.syncedAt) {
+          const existingSnap = loadStudioSnapshot();
+          if (latestStatus.hasCustomScanner && !existingSnap?.customScannerDataUrl) {
+            void fetch('/api/bot/backup')
+              .then(async (r) => (r.ok ? ((await r.json()) as { customScannerDataUrl?: string }) : null))
+              .then(async (bk) => {
+                const compact = bk?.customScannerDataUrl
+                  ? await compressQrForCloud(bk.customScannerDataUrl)
+                  : '';
+                saveStudioSnapshot(latestCfg!, latestRules, compact);
+              })
+              .catch(() => {});
+          } else {
+            saveStudioSnapshot(latestCfg, latestRules);
           }
         }
       } catch {
@@ -278,7 +385,7 @@ function StudioWorkspace() {
       await Promise.all([fetchRuntimeLeads(), fetchPayments()]);
     };
     void boot();
-  }, [fetchRuntimeLeads, fetchPayments]);
+  }, [compressQrForCloud, fetchPayments, fetchRuntimeLeads, loadStudioSnapshot, saveStudioSnapshot, showToast]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
@@ -341,6 +448,13 @@ function StudioWorkspace() {
           }
 
           await fetchServerStatus();
+          if (workspace.config) {
+            saveStudioSnapshot(
+              workspace.config,
+              workspace.behaviorRules ?? behaviorRulesRef.current,
+              workspace.customScannerDataUrl || undefined,
+            );
+          }
 
           if (workspace.leads.length > 0) {
             for (const l of workspace.leads) {
@@ -376,7 +490,7 @@ function StudioWorkspace() {
       }
     });
     return unsubscribe;
-  }, [compressQrForCloud, fetchRuntimeLeads, fetchServerStatus]);
+  }, [compressQrForCloud, fetchRuntimeLeads, fetchServerStatus, saveStudioSnapshot]);
 
   useEffect(() => {
     if (activeTab !== 'leads' && activeTab !== 'approvals' && activeTab !== 'broadcast') {
@@ -418,6 +532,7 @@ function StudioWorkspace() {
           removedDoubtIdsRef.current = [];
         }
 
+        saveStudioSnapshot(targetConfig, behaviorRulesRef.current);
         setHasUnsavedChanges(false);
         setScannerVersion((v) => v + 1);
         await fetchServerStatus();
@@ -433,7 +548,7 @@ function StudioWorkspace() {
         setSyncing(false);
       }
     },
-    [fetchServerStatus, showToast],
+    [fetchServerStatus, saveStudioSnapshot, showToast],
   );
 
   useEffect(() => {
@@ -461,6 +576,7 @@ function StudioWorkspace() {
       }
       const nextRules = { ...DEFAULT_BEHAVIOR_RULES, ...data.rules };
       setBehaviorRules(nextRules);
+      saveStudioSnapshot(config, nextRules);
       if (userRef.current) {
         void saveOwnerBotSettings(userRef.current.uid, nextRules).catch(() => {});
       }
@@ -503,6 +619,11 @@ function StudioWorkspace() {
       }
     }
 
+    saveStudioSnapshot(
+      result.updatedConfig ?? config,
+      result.updatedRules ? { ...DEFAULT_BEHAVIOR_RULES, ...result.updatedRules } : behaviorRulesRef.current,
+    );
+
     if (result.log) {
       setTrainingLogs((prev) => [result.log, ...prev.filter((l) => l.id !== result.log.id)]);
     }
@@ -528,11 +649,12 @@ function StudioWorkspace() {
       showToast(data.error || 'Scanner upload failed.');
       return;
     }
-    if (userRef.current) {
-      const compactQr = await compressQrForCloud(dataUrl);
-      if (compactQr) {
-        void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, compactQr).catch(() => {});
-      }
+    const compactQr = await compressQrForCloud(dataUrl);
+    if (compactQr) {
+      saveStudioSnapshot(config, behaviorRulesRef.current, compactQr);
+    }
+    if (userRef.current && compactQr) {
+      void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, compactQr).catch(() => {});
     }
     setScannerVersion((v) => v + 1);
     await fetchServerStatus();
@@ -541,6 +663,7 @@ function StudioWorkspace() {
 
   async function handleResetScanner() {
     await fetch('/api/bot/scanner', { method: 'DELETE' });
+    saveStudioSnapshot(config, behaviorRulesRef.current, '');
     if (userRef.current) {
       void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, '').catch(() => {});
     }

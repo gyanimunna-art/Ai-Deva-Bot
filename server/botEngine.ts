@@ -628,11 +628,21 @@ function isFatalAiConfigOrQuotaError(err: unknown): boolean {
 }
 
 function getConfiguredGeminiKeys(): string[] {
-  const rawCombined = [process.env.GEMINI_API_KEY ?? '', process.env.GEMINI_API_KEYS ?? ''].join(',');
+  const numberedKeys = Object.entries(process.env)
+    .filter(([name, val]) => /^GEMINI_API_KEY_?\d+$/i.test(name) && Boolean(val?.trim()))
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([, val]) => val ?? '');
+
+  const rawCombined = [
+    process.env.GEMINI_API_KEY ?? '',
+    process.env.GEMINI_API_KEYS ?? '',
+    ...numberedKeys,
+  ].join(',');
+
   const parts = rawCombined
     .split(/[\s,;]+/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => Boolean(s) && s !== 'MY_GEMINI_API_KEY');
   const unique: string[] = [];
   for (const k of parts) {
     if (!unique.includes(k)) unique.push(k);

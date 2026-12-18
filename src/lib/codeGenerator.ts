@@ -72,9 +72,17 @@ from google import genai
 from google.genai import types
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+_NUMBERED_GEMINI_KEYS = [
+    v.strip()
+    for k, v in sorted(os.environ.items(), key=lambda kv: kv[0])
+    if re.fullmatch(r"GEMINI_API_KEY_?\\d+", k, re.I) and v.strip()
+]
 GEMINI_KEYS = [
     k.strip()
-    for k in re.split(r"[,\\n;\\s]+", ",".join(filter(None, [os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEYS", "")])))
+    for k in re.split(
+        r"[,\\n;\\s]+",
+        ",".join(filter(None, [os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEYS", ""), *_NUMBERED_GEMINI_KEYS])),
+    )
     if k.strip() and k.strip() != "MY_GEMINI_API_KEY"
 ]
 GEMINI_KEYS = list(dict.fromkeys(GEMINI_KEYS))
@@ -567,9 +575,13 @@ import TelegramBot from 'node-telegram-bot-api';
 import { GoogleGenAI } from '@google/genai';
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim();
+const NUMBERED_GEMINI_KEYS = Object.entries(process.env)
+  .filter(([name, val]) => /^GEMINI_API_KEY_?\\d+$/i.test(name) && Boolean(val?.trim()))
+  .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+  .map(([, val]) => val || '');
 const GEMINI_KEYS = Array.from(
   new Set(
-    [process.env.GEMINI_API_KEY || '', process.env.GEMINI_API_KEYS || '']
+    [process.env.GEMINI_API_KEY || '', process.env.GEMINI_API_KEYS || '', ...NUMBERED_GEMINI_KEYS]
       .join(',')
       .split(/[,\\n;\\s]+/)
       .map((s) => s.trim())
