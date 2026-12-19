@@ -9,25 +9,46 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
   <title>Admin Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #080c14;
-      --surface: #101724;
-      --surface-2: #0b111c;
-      --border: #1e293b;
-      --border-strong: #2c3b52;
-      --ink: #f1f5f9;
-      --ink-2: #cbd5e1;
-      --muted: #8b9bb4;
-      --accent: #0ea5e9;
-      --accent-hover: #0284c7;
-      --green: #10b981;
-      --green-dim: rgba(16, 185, 129, 0.14);
-      --amber: #f59e0b;
-      --amber-dim: rgba(245, 158, 11, 0.14);
-      --red: #ef4444;
-      --red-dim: rgba(239, 68, 68, 0.14);
+      --bg: #F5F7FA;
+      --sidebar: #FFFFFF;
+      --surface: #FFFFFF;
+      --surface-2: #F8FAFC;
+      --surface-hover: #F1F5F9;
+      --border: #E8ECF2;
+      --border-strong: #D5DCE6;
+      --ink: #172033;
+      --ink-2: #334155;
+      --muted: #64748B;
+      --accent: #635BFF;
+      --accent-hover: #4F46E5;
+      --accent-soft: #EEF2FF;
+      --accent-border: #C7D2FE;
+      --blue: #3B82F6;
+      --blue-soft: #EFF6FF;
+      --blue-text: #1D4ED8;
+      --blue-border: #BFDBFE;
+      --green: #059669;
+      --green-text: #047857;
+      --green-dim: #ECFDF5;
+      --green-border: #A7F3D0;
+      --amber: #D97706;
+      --amber-text: #B45309;
+      --amber-dim: #FEF3C7;
+      --amber-border: #FDE68A;
+      --red: #DC2626;
+      --red-text: #B91C1C;
+      --red-dim: #FEF2F2;
+      --red-border: #FECACA;
+      --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.03);
+      --shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.12);
+      --radius-sm: 8px;
+      --radius: 12px;
+      --radius-lg: 16px;
+      --sidebar-w: 248px;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
@@ -35,111 +56,207 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       padding: 0;
       background: var(--bg);
       color: var(--ink);
-      font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      font-weight: 500;
+      font-variant-numeric: lining-nums tabular-nums;
+      font-feature-settings: "lnum" 1, "tnum" 1, "zero" 0, "ss01" 0;
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
     }
-    body { padding-bottom: 84px; }
+    body { padding-bottom: 84px; min-height: 100vh; }
     h1, h2, h3, .display {
-      font-family: 'Plus Jakarta Sans', 'DM Sans', sans-serif;
-      letter-spacing: -0.015em;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
     }
-    .mono {
-      font-family: 'JetBrains Mono', ui-monospace, monospace;
-      font-variant-numeric: tabular-nums;
+    /* Standard clean numeric glyphs — NO slashed or dotted zero */
+    .mono, input, select, textarea, button, .kpi-val, .utr-val, .data-cell-val {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      font-variant-numeric: lining-nums tabular-nums;
+      font-feature-settings: "lnum" 1, "tnum" 1, "zero" 0, "ss01" 0;
     }
+    button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Top Header */
     header {
       position: sticky;
       top: 0;
       z-index: 40;
-      background: rgba(8, 12, 20, 0.92);
+      background: rgba(255, 255, 255, 0.94);
       backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
-      padding: 10px 14px;
+      padding: 12px 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
     .brand-mark {
-      width: 34px;
-      height: 34px;
-      border-radius: 9px;
-      background: #132238;
-      border: 1px solid #233a5c;
-      color: var(--accent);
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #635BFF 0%, #3B82F6 100%);
+      color: #FFFFFF;
       display: flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(99, 91, 255, 0.24);
     }
-    .brand-title { font-size: 14px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .brand-sub { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
-    .conn-dot.online { background: var(--green); }
-    .conn-dot.offline { background: var(--red); }
-    .hdr-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .brand-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: -0.015em;
+    }
+    .brand-sub {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .conn-dot { width: 8px; height: 8px; border-radius: 50%; background: #94A3B8; flex-shrink: 0; }
+    .conn-dot.online { background: var(--green); box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.16); }
+    .conn-dot.offline { background: var(--red); box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.15); }
+    .hdr-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .hdr-btn {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      min-height: 36px;
-      padding: 0 10px;
-      border-radius: 8px;
+      gap: 6px;
+      min-height: 38px;
+      padding: 0 13px;
+      border-radius: 9px;
       background: var(--surface);
       border: 1px solid var(--border-strong);
       color: var(--ink-2);
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      box-shadow: var(--shadow-xs);
+      transition: all 0.16s ease;
     }
-    .hdr-btn:active { opacity: 0.75; }
-    main { max-width: 820px; margin: 0 auto; padding: 14px; }
+    .hdr-btn:hover { background: var(--surface-2); border-color: #CBD5E1; color: var(--ink); }
+    .hdr-btn:active { transform: translateY(1px); }
+
+    /* Main Workspace */
+    main { max-width: 1080px; margin: 0 auto; padding: 18px 16px; }
+
+    /* KPI Stat Cards */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 10px;
-      margin-bottom: 14px;
+      gap: 12px;
+      margin-bottom: 18px;
     }
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
     }
-    .kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 500; }
-    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--ink); }
+    .kpi:hover {
+      transform: translateY(-1px);
+      border-color: var(--border-strong);
+      box-shadow: 0 8px 22px rgba(15, 23, 42, 0.06);
+    }
+    .kpi-body { min-width: 0; }
+    .kpi-lbl {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+      line-height: 1.3;
+    }
+    .kpi-val {
+      font-size: 26px;
+      font-weight: 700;
+      margin-top: 6px;
+      color: var(--ink);
+      line-height: 1.1;
+      letter-spacing: -0.025em;
+    }
+    .kpi-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .kpi-icon.amber { background: var(--amber-dim); color: var(--amber); border: 1px solid var(--amber-border); }
+    .kpi-icon.blue { background: var(--blue-soft); color: var(--blue); border: 1px solid var(--blue-border); }
+    .kpi-icon.green { background: var(--green-dim); color: var(--green); border: 1px solid var(--green-border); }
+    @media (max-width: 520px) {
+      .kpi-grid { gap: 8px; }
+      .kpi { padding: 12px 11px; flex-direction: column-reverse; gap: 8px; }
+      .kpi-icon { width: 32px; height: 32px; border-radius: 8px; }
+      .kpi-val { font-size: 22px; margin-top: 3px; }
+      .kpi-lbl { font-size: 11px; }
+    }
+
+    /* Cards */
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 16px;
-      margin-bottom: 12px;
+      border-radius: var(--radius-lg);
+      padding: 20px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow-sm);
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
     }
-    .card-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
-    .card-title { font-size: 15px; font-weight: 700; margin: 0; color: var(--ink); }
-    .card-sub { font-size: 12px; color: var(--muted); margin: 4px 0 0; line-height: 1.45; }
+    .card-click { cursor: pointer; }
+    .card-click:hover {
+      border-color: var(--accent-border);
+      box-shadow: 0 6px 20px rgba(99, 91, 255, 0.08);
+    }
+    .card-hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    .card-title { font-size: 16px; font-weight: 700; margin: 0; color: var(--ink); letter-spacing: -0.015em; }
+    .card-sub { font-size: 13px; font-weight: 500; color: var(--muted); margin: 4px 0 0; line-height: 1.5; }
+
+    /* Segmented Filter Bars */
     .seg-bar {
       display: flex;
       gap: 4px;
       padding: 4px;
-      background: var(--surface-2);
+      background: #EDF1F6;
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 11px;
       overflow-x: auto;
-      margin-bottom: 12px;
+      margin-bottom: 14px;
+      scrollbar-width: none;
     }
+    .seg-bar::-webkit-scrollbar { display: none; }
     .seg-btn {
       flex: 1 0 auto;
       min-height: 36px;
-      padding: 0 12px;
-      border: none;
-      border-radius: 7px;
+      padding: 0 14px;
+      border: 1px solid transparent;
+      border-radius: 8px;
       background: transparent;
       color: var(--muted);
-      font-family: inherit;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
@@ -147,61 +264,141 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       align-items: center;
       justify-content: center;
       gap: 6px;
+      transition: all 0.16s ease;
     }
-    .seg-btn.active { background: #192438; color: var(--ink); border: 1px solid #283956; }
-    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    label.field { display: block; margin-bottom: 12px; }
-    label.field > span { display: block; font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 5px; }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn.active {
+      background: #FFFFFF;
+      color: var(--accent);
+      border-color: var(--border);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+    /* Forms & Inputs */
+    label.field { display: block; margin-bottom: 14px; }
+    label.field > span {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      margin-bottom: 6px;
+    }
     input[type="text"], input[type="url"], input[type="number"], textarea, select {
       width: 100%;
-      padding: 10px 12px;
-      font-size: 13px;
+      min-height: 44px;
+      padding: 10px 13px;
+      font-size: 13.5px;
+      font-weight: 500;
       border: 1px solid var(--border-strong);
-      border-radius: 9px;
-      background: var(--surface-2);
+      border-radius: 10px;
+      background: #FFFFFF;
       color: var(--ink);
-      font-family: inherit;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
     }
+    input::placeholder, textarea::placeholder { color: #94A3B8; font-weight: 500; }
     input:focus, textarea:focus, select:focus {
       outline: none;
       border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(99, 91, 255, 0.14);
     }
-    textarea { resize: vertical; line-height: 1.45; }
+    input[type="file"] {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    input[type="file"]::file-selector-button {
+      margin-right: 10px;
+      padding: 7px 12px;
+      border: 1px solid var(--accent-border);
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    textarea { resize: vertical; line-height: 1.5; min-height: 80px; }
+
+    /* Buttons */
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 7px;
       min-height: 44px;
-      padding: 0 15px;
-      border-radius: 9px;
+      padding: 0 18px;
+      border-radius: 10px;
       border: 1px solid transparent;
-      font-family: inherit;
-      font-size: 13px;
+      font-size: 13.5px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      transition: all 0.16s ease;
     }
-    .btn-sm { min-height: 36px; padding: 0 11px; font-size: 12px; }
-    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); color: #041322; font-weight: 700; }
-    .btn-primary:hover { background: #38bdf8; }
-    .btn-green { background: var(--green); color: #031c13; font-weight: 700; }
-    .btn-red { background: var(--red-dim); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
-    .btn-ghost { background: var(--surface-2); color: var(--ink-2); border-color: var(--border-strong); }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn-sm { min-height: 38px; padding: 0 13px; font-size: 12.5px; border-radius: 9px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+    .btn-primary {
+      background: var(--accent);
+      color: #FFFFFF;
+      font-weight: 600;
+      box-shadow: 0 2px 6px rgba(99, 91, 255, 0.25);
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); box-shadow: 0 4px 12px rgba(99, 91, 255, 0.30); }
+    .btn-green {
+      background: var(--green-dim);
+      color: var(--green-text);
+      border-color: var(--green-border);
+      font-weight: 700;
+    }
+    .btn-green:hover:not(:disabled) { background: #D1FAE5; border-color: #6EE7B7; }
+    .btn-red {
+      background: var(--red-dim);
+      color: var(--red-text);
+      border-color: var(--red-border);
+      font-weight: 600;
+    }
+    .btn-red:hover:not(:disabled) { background: #FEE2E2; border-color: #FCA5A5; }
+    .btn-blue {
+      background: var(--blue-soft);
+      color: var(--blue-text);
+      border-color: var(--blue-border);
+      font-weight: 600;
+    }
+    .btn-blue:hover:not(:disabled) { background: #DBEAFE; border-color: #93C5FD; }
+    .btn-ghost {
+      background: #FFFFFF;
+      color: var(--ink-2);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-xs);
+    }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-2); border-color: #CBD5E1; color: var(--ink); }
     .btn-block { width: 100%; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .grid-4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
     @media (min-width: 640px) { .grid-4 { grid-template-columns: repeat(4, 1fr); } }
+    @media (max-width: 440px) { .grid-2 { grid-template-columns: 1fr 1fr; gap: 8px; } }
+
+    /* Payment Screenshot & Structured Details */
     .shot-wrap {
       position: relative;
-      margin-top: 10px;
-      background: #05080f;
-      border: 1px solid var(--border-strong);
-      border-radius: 10px;
+      margin-top: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
       overflow: hidden;
       cursor: zoom-in;
+      transition: border-color 0.16s ease;
     }
+    .shot-wrap:hover { border-color: var(--accent-border); }
     .shot-img {
       width: 100%;
       height: 260px;
@@ -210,104 +407,259 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     }
     .shot-zoom-tag {
       position: absolute;
-      bottom: 8px;
-      right: 8px;
+      bottom: 10px;
+      right: 10px;
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 5px 9px;
-      border-radius: 7px;
-      background: rgba(8, 12, 20, 0.88);
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.94);
       border: 1px solid var(--border-strong);
       color: var(--ink);
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
+      box-shadow: var(--shadow-sm);
     }
     .utr-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 10px;
-      padding: 10px 12px;
-      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 12px 14px;
+      margin-top: 12px;
     }
-    .utr-val { font-size: 15px; font-weight: 700; color: var(--ink); letter-spacing: 0.03em; }
-    .meta-line { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .data-cell-lbl { display: block; font-size: 11px; color: var(--muted); }
-    .data-cell-val { display: block; font-size: 13px; font-weight: 600; color: var(--ink); margin-top: 2px; }
-    .status-txt { font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; }
-    .st-pending { color: var(--amber); }
-    .st-approved { color: var(--green); }
-    .st-rejected { color: var(--red); }
-    .st-tg { color: var(--accent); }
+    .utr-val {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: 0.02em;
+      display: block;
+      margin-top: 2px;
+    }
+    .pay-meta-grid {
+      margin-top: 12px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      background: #FFFFFF;
+    }
+    @media (min-width: 640px) { .pay-meta-grid { grid-template-columns: repeat(4, 1fr); } }
+    .pay-meta-cell {
+      padding: 10px 12px;
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    @media (min-width: 640px) {
+      .pay-meta-cell { border-bottom: none; }
+      .pay-meta-cell:last-child { border-right: none; }
+    }
+    .meta-line { font-size: 12.5px; font-weight: 500; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .data-cell-lbl {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.01em;
+    }
+    .data-cell-val {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 3px;
+    }
+
+    /* Status Badges */
+    .status-txt {
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-hover);
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+    .st-pending { background: var(--amber-dim); color: var(--amber-text); border: 1px solid var(--amber-border); }
+    .st-approved { background: var(--green-dim); color: var(--green-text); border: 1px solid var(--green-border); }
+    .st-rejected { background: var(--red-dim); color: var(--red-text); border: 1px solid var(--red-border); }
+    .st-tg { background: var(--blue-soft); color: var(--blue-text); border: 1px solid var(--blue-border); }
+
+    /* Chat Thread & Simulator */
     .chat-box {
-      max-height: 270px;
+      max-height: 290px;
       overflow-y: auto;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      margin: 10px 0;
+      border-radius: 12px;
+      padding: 14px;
+      margin: 12px 0;
     }
-    .turn { margin-bottom: 10px; font-size: 13px; line-height: 1.5; }
-    .turn-c { color: var(--ink); }
-    .turn-b { color: var(--ink-2); }
-    .turn-role { font-size: 11px; font-weight: 700; color: var(--muted); display: block; margin-bottom: 1px; }
-    .quick-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 6px; }
+    .turn {
+      margin-bottom: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.5;
+      border: 1px solid var(--border);
+    }
+    .turn-c { background: #FFFFFF; color: var(--ink); }
+    .turn-b { background: var(--accent-soft); border-color: var(--accent-border); color: var(--ink); }
+    .turn-role { font-size: 10.5px; font-weight: 700; color: var(--muted); display: block; margin-bottom: 3px; letter-spacing: 0.03em; }
+    .quick-row { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px; scrollbar-width: none; }
+    .quick-row::-webkit-scrollbar { display: none; }
     .chip-btn {
-      background: var(--surface-2);
-      color: var(--ink-2);
-      border: 1px solid var(--border-strong);
+      background: var(--blue-soft);
+      color: var(--blue-text);
+      border: 1px solid var(--blue-border);
       border-radius: 8px;
-      padding: 7px 10px;
-      font-size: 11px;
+      padding: 7px 12px;
+      font-size: 12px;
       font-weight: 600;
       white-space: nowrap;
       cursor: pointer;
+      transition: all 0.16s ease;
     }
+    .chip-btn:hover { background: #DBEAFE; border-color: #93C5FD; }
+
+    /* Modern CSS Toggle Switches (keeps exact checkbox element & handler) */
     .toggle-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 0;
+      gap: 14px;
+      padding: 12px 0;
       border-bottom: 1px solid var(--border);
     }
     .toggle-row:last-child { border-bottom: none; }
-    .qr-box {
-      width: 176px;
-      height: 176px;
-      background: #fff;
+    .toggle-row input[type="checkbox"] {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 44px !important;
+      height: 24px !important;
+      min-height: 24px !important;
+      padding: 0 !important;
+      border-radius: 999px;
+      background: #CBD5E1;
+      border: 1px solid #CBD5E1;
+      position: relative;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+    .toggle-row input[type="checkbox"]::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+      transition: transform 0.18s ease;
+    }
+    .toggle-row input[type="checkbox"]:checked {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .toggle-row input[type="checkbox"]:checked::after {
+      transform: translateX(20px);
+    }
+
+    /* Plan & Doubt Nested Rows */
+    .plan-row-box, .doubt-row-box {
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 10px;
+      background: var(--surface-2);
+      transition: border-color 0.16s ease;
+    }
+    .plan-row-box:hover, .doubt-row-box:hover { border-color: var(--border-strong); }
+    .list-row {
+      padding: 11px 0;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .list-row:first-child { border-top: none; padding-top: 2px; }
+    .status-info-box {
+      margin-top: 10px;
+      padding: 12px 14px;
+      border-radius: 11px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .notice-box {
+      margin-top: 10px;
+      padding: 10px 12px;
       border-radius: 10px;
-      padding: 8px;
+      background: var(--red-dim);
+      border: 1px solid var(--red-border);
+      color: var(--red-text);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+    .kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .kv-row:last-of-type { border-bottom: none; }
+
+    /* QR Box */
+    .qr-box {
+      width: 180px;
+      height: 180px;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
       flex-shrink: 0;
+      box-shadow: var(--shadow-xs);
     }
     .qr-box img { width: 100%; height: 100%; object-fit: contain; }
+
+    /* Navigation: Mobile Bottom Bar / Desktop Crisp White Left Sidebar */
+    .sidebar-brand, .sidebar-profile { display: none; }
     .bottom-nav {
       position: fixed;
       bottom: 0;
       left: 0;
       right: 0;
       z-index: 45;
-      background: rgba(11, 17, 28, 0.96);
+      background: rgba(255, 255, 255, 0.96);
       backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      height: 64px;
+      height: 66px;
+      box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.04);
     }
     .nav-btn {
       background: transparent;
       border: none;
       color: var(--muted);
-      font-family: inherit;
       font-size: 11px;
       font-weight: 600;
       display: flex;
@@ -317,25 +669,126 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       gap: 4px;
       cursor: pointer;
       position: relative;
-      padding: 0;
+      padding: 6px 2px;
+      transition: all 0.16s ease;
     }
+    .nav-btn:hover { color: var(--ink); }
     .nav-btn.active { color: var(--accent); }
+    .nav-btn.active::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 24%;
+      right: 24%;
+      height: 3px;
+      border-radius: 0 0 4px 4px;
+      background: var(--accent);
+    }
     .nav-badge {
       position: absolute;
-      top: 7px;
+      top: 6px;
       right: 16%;
-      min-width: 17px;
-      height: 17px;
-      padding: 0 4px;
-      border-radius: 6px;
-      background: var(--amber);
-      color: #080c14;
-      font-size: 10px;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 10.5px;
       font-weight: 700;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      box-shadow: 0 2px 6px rgba(99, 91, 255, 0.3);
     }
+
+    /* Desktop / Tablet Left Sidebar Layout */
+    @media (min-width: 900px) {
+      body { padding-bottom: 24px; padding-left: var(--sidebar-w); }
+      header { padding: 14px 28px; }
+      main { padding: 24px 28px; }
+      .bottom-nav {
+        top: 0;
+        right: auto;
+        bottom: 0;
+        left: 0;
+        width: var(--sidebar-w);
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        justify-content: flex-start;
+        padding: 18px 14px;
+        gap: 4px;
+        background: var(--sidebar);
+        border-top: none;
+        border-right: 1px solid var(--border);
+        box-shadow: 2px 0 12px rgba(15, 23, 42, 0.025);
+      }
+      .sidebar-brand {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        padding: 6px 8px 18px;
+        margin-bottom: 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .sidebar-brand-title { font-size: 15px; font-weight: 700; color: var(--ink); letter-spacing: -0.02em; }
+      .sidebar-brand-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); }
+      .nav-btn {
+        flex-direction: row;
+        justify-content: flex-start;
+        gap: 12px;
+        min-height: 44px;
+        padding: 0 14px;
+        border-radius: 10px;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--ink-2);
+      }
+      .nav-btn:hover { background: var(--surface-hover); color: var(--ink); }
+      .nav-btn.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+      .nav-btn.active::before {
+        top: 8px;
+        bottom: 8px;
+        left: -14px;
+        right: auto;
+        width: 4px;
+        height: auto;
+        border-radius: 0 4px 4px 0;
+        background: var(--accent);
+      }
+      .nav-badge {
+        position: static;
+        margin-left: auto;
+      }
+      .sidebar-profile {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: auto;
+        padding: 12px 10px 4px;
+        border-top: 1px solid var(--border);
+      }
+      .avatar-circle {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 13px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+    }
+
+    /* Utility, Modals, Toast, Simulator */
     .hidden { display: none !important; }
     .toast {
       position: fixed;
@@ -343,71 +796,99 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       left: 50%;
       transform: translateX(-50%);
       z-index: 70;
-      background: #172236;
+      background: #FFFFFF;
       border: 1px solid var(--border-strong);
       color: var(--ink);
-      padding: 10px 16px;
-      border-radius: 10px;
-      font-size: 12px;
+      padding: 11px 18px;
+      border-radius: 12px;
+      font-size: 13px;
       font-weight: 600;
       max-width: 92vw;
       text-align: center;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      box-shadow: var(--shadow-lg);
     }
+    @media (min-width: 900px) { .toast { bottom: 26px; left: calc(50% + var(--sidebar-w) / 2); } }
     .modal {
       position: fixed;
       inset: 0;
       z-index: 80;
-      background: rgba(4, 7, 13, 0.94);
+      background: rgba(241, 245, 249, 0.92);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 14px;
+      padding: 18px;
     }
     .modal-bar {
       width: 100%;
-      max-width: 720px;
+      max-width: 760px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
+      padding: 10px 14px;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 12px;
       color: var(--ink);
-      font-size: 13px;
-      font-weight: 600;
+      font-size: 13.5px;
+      font-weight: 700;
+      box-shadow: var(--shadow-sm);
     }
-    .modal img { max-width: 100%; max-height: 82vh; object-fit: contain; border-radius: 10px; border: 1px solid var(--border-strong); }
-    .empty { text-align: center; padding: 30px 14px; color: var(--muted); font-size: 13px; }
+    .modal img {
+      max-width: 100%;
+      max-height: 80vh;
+      object-fit: contain;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: #FFFFFF;
+      box-shadow: var(--shadow-lg);
+    }
+    .empty {
+      text-align: center;
+      padding: 36px 16px;
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 500;
+    }
     .attach-note {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      font-size: 12px;
-      color: var(--ink-2);
-      margin-bottom: 8px;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 10px;
     }
     .sim-msg {
-      padding: 9px 11px;
-      border-radius: 9px;
-      margin-bottom: 8px;
-      font-size: 13px;
-      line-height: 1.45;
+      padding: 10px 13px;
+      border-radius: 11px;
+      margin-bottom: 9px;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.5;
       border: 1px solid var(--border);
     }
-    .sim-c { background: #132238; border-color: #1f3657; color: var(--ink); }
-    .sim-b { background: var(--surface-2); color: var(--ink-2); }
+    .sim-c { background: #FFFFFF; color: var(--ink); }
+    .sim-b { background: var(--accent-soft); border-color: var(--accent-border); color: var(--ink); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
       </div>
       <div style="min-width:0;">
         <div class="brand-title" id="hdrTitle">Admin Console</div>
@@ -420,7 +901,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     <div class="hdr-actions">
       <button type="button" class="hdr-btn" onclick="toggleSound()" id="soundBtn">Alert ON</button>
       <button type="button" class="hdr-btn" onclick="refreshAll(true)">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         Sync
       </button>
     </div>
@@ -429,16 +910,31 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
   <main>
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-lbl">Pending Verify</div>
-        <div class="kpi-val mono" style="color: var(--amber)" id="kpiPending">0</div>
+        <div class="kpi-body">
+          <div class="kpi-lbl">Pending Verify</div>
+          <div class="kpi-val mono" style="color: var(--amber-text)" id="kpiPending">0</div>
+        </div>
+        <div class="kpi-icon amber" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        </div>
       </div>
       <div class="kpi">
-        <div class="kpi-lbl">Telegram Users</div>
-        <div class="kpi-val mono" style="color: var(--accent)" id="kpiTg">0</div>
+        <div class="kpi-body">
+          <div class="kpi-lbl">Telegram Users</div>
+          <div class="kpi-val mono" style="color: var(--blue-text)" id="kpiTg">0</div>
+        </div>
+        <div class="kpi-icon blue" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </div>
       </div>
       <div class="kpi">
-        <div class="kpi-lbl">Approved Buyers</div>
-        <div class="kpi-val mono" style="color: var(--green)" id="kpiApproved">0</div>
+        <div class="kpi-body">
+          <div class="kpi-lbl">Approved Buyers</div>
+          <div class="kpi-val mono" style="color: var(--green-text)" id="kpiApproved">0</div>
+        </div>
+        <div class="kpi-icon green" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        </div>
       </div>
     </div>
 
@@ -782,27 +1278,43 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
   </main>
 
   <nav class="bottom-nav" aria-label="Admin sections">
+    <div class="sidebar-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+      </div>
+      <div style="min-width:0;">
+        <div class="sidebar-brand-title">Admin Panel</div>
+        <div class="sidebar-brand-sub">Bot Management</div>
+      </div>
+    </div>
     <button type="button" class="nav-btn active" onclick="switchTab('approvals', this)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
       <span>Requests</span>
       <span class="nav-badge hidden" id="navPendingBadge">0</span>
     </button>
     <button type="button" class="nav-btn" onclick="switchTab('chats', this)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>Chats</span>
     </button>
     <button type="button" class="nav-btn" onclick="switchTab('train', this)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
       <span>Train Bot</span>
     </button>
     <button type="button" class="nav-btn" onclick="switchTab('plans', this)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" x2="22" y1="10" y2="10"/></svg>
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" x2="22" y1="10" y2="10"/></svg>
       <span>Plans/QR</span>
     </button>
     <button type="button" class="nav-btn" onclick="switchTab('server', this)">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
       <span>Server</span>
     </button>
+    <div class="sidebar-profile">
+      <div class="avatar-circle">AD</div>
+      <div style="min-width:0;">
+        <div style="font-size:13px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Owner Admin</div>
+        <div style="font-size:11.5px;font-weight:500;color:var(--muted);">Full Access</div>
+      </div>
+    </div>
   </nav>
 
   <div id="imgModal" class="modal hidden" onclick="this.classList.add('hidden')">
@@ -1034,15 +1546,15 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
               '<span class="data-cell-lbl">12-Digit UTR / Reference ID</span>' +
               '<span class="utr-val mono">' + esc(p.utrNumber || 'Not Provided') + '</span>' +
             '</div>' +
-            (p.utrNumber ? '<button type="button" class="btn btn-ghost btn-sm" onclick="copyText(' + esc(JSON.stringify(p.utrNumber)) + ')">Copy UTR</button>' : '') +
+            (p.utrNumber ? '<button type="button" class="btn btn-blue btn-sm" onclick="copyText(' + esc(JSON.stringify(p.utrNumber)) + ')">Copy UTR</button>' : '') +
           '</div>' +
-          '<div class="grid-4" style="margin-top:12px;">' +
-            '<div><span class="data-cell-lbl">Selected Plan</span><span class="data-cell-val">' + esc(p.planTitle || 'Plan') + '</span></div>' +
-            '<div><span class="data-cell-lbl">Plan Amount</span><span class="data-cell-val mono">' + esc(fmtInr(p.amountInr)) + '</span></div>' +
-            '<div><span class="data-cell-lbl">AI Read Amount</span><span class="data-cell-val mono">' + esc((p.aiDetectedAmount || '—') + (p.aiPaymentApp ? ' (' + p.aiPaymentApp + ')' : '')) + '</span></div>' +
-            '<div><span class="data-cell-lbl">Receipt Time</span><span class="data-cell-val mono">' + esc(p.aiPaymentDateTime || fmtTime(p.createdAt)) + '</span></div>' +
+          '<div class="pay-meta-grid">' +
+            '<div class="pay-meta-cell"><span class="data-cell-lbl">Selected Plan</span><span class="data-cell-val">' + esc(p.planTitle || 'Plan') + '</span></div>' +
+            '<div class="pay-meta-cell"><span class="data-cell-lbl">Plan Amount</span><span class="data-cell-val mono">' + esc(fmtInr(p.amountInr)) + '</span></div>' +
+            '<div class="pay-meta-cell"><span class="data-cell-lbl">AI Read Amount</span><span class="data-cell-val mono">' + esc((p.aiDetectedAmount || '—') + (p.aiPaymentApp ? ' (' + p.aiPaymentApp + ')' : '')) + '</span></div>' +
+            '<div class="pay-meta-cell"><span class="data-cell-lbl">Receipt Time</span><span class="data-cell-val mono">' + esc(p.aiPaymentDateTime || fmtTime(p.createdAt)) + '</span></div>' +
           '</div>' +
-          '<div class="meta-line" style="margin-top:8px;"><span>Uploaded:</span><span class="mono">' + esc(fmtTime(p.createdAt)) + '</span><span>&middot;</span><span>' + esc(p.customerNote || '') + '</span></div>' +
+          '<div class="meta-line" style="margin-top:10px;"><span>Uploaded:</span><span class="mono">' + esc(fmtTime(p.createdAt)) + '</span><span>&middot;</span><span>' + esc(p.customerNote || '') + '</span></div>' +
           (shot
             ? '<div class="shot-wrap" onclick="zoomImage(' + esc(JSON.stringify(shot)) + ', ' + esc(JSON.stringify(p.customerName + ' — ' + (p.utrNumber || 'Receipt'))) + ')">' +
                 '<img class="shot-img" src="' + esc(shot) + '" alt="Payment Screenshot" />' +
@@ -1076,10 +1588,10 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         const chTxt = l.channel === 'telegram' ? '<span class="status-txt st-tg">Telegram</span>' : '<span class="status-txt" style="color:var(--muted);">Test</span>';
         const stCls = l.isBlocked ? 'st-rejected' : l.status === 'approved' ? 'st-approved' : l.status === 'payment_pending' || l.status === 'ready_to_buy' ? 'st-pending' : '';
         const stLbl = l.isBlocked ? 'Blocked' : l.status;
-        return '<div class="card" style="cursor:pointer;" onclick="openLeadDetail(' + esc(JSON.stringify(l.id)) + ')">' +
+        return '<div class="card card-click" onclick="openLeadDetail(' + esc(JSON.stringify(l.id)) + ')">' +
           '<div class="row-between">' +
-            '<div><strong style="font-size:14px;">' + esc(l.customerName) + '</strong> <span class="mono" style="font-size:12px;color:var(--muted);">' + esc(l.customerHandle) + '</span></div>' +
-            '<div class="meta-line">' + chTxt + '<span>&middot;</span><span class="status-txt ' + stCls + '">' + esc(stLbl) + '</span></div>' +
+            '<div><strong style="font-size:14.5px;font-weight:700;color:var(--ink);">' + esc(l.customerName) + '</strong> <span class="mono" style="font-size:12px;font-weight:500;color:var(--muted);">' + esc(l.customerHandle) + '</span></div>' +
+            '<div class="meta-line">' + chTxt + '<span class="status-txt ' + stCls + '">' + esc(stLbl) + '</span></div>' +
           '</div>' +
           '<div style="font-size:13px;color:var(--ink-2);margin-top:6px;">' + esc(l.lastMessage) + '</div>' +
           '<div class="row-between" style="margin-top:8px;font-size:11px;color:var(--muted);">' +
@@ -1180,7 +1692,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         '<div class="sim-msg ' + (m.role === 'customer' ? 'sim-c' : 'sim-b') + '">' +
           '<span class="turn-role">' + (m.role === 'customer' ? 'CUSTOMER' : 'BOT REPLY') + '</span>' +
           '<div style="white-space:pre-wrap;">' + esc(m.text) + '</div>' +
-          (m.sendScanner ? '<div style="margin-top:6px;font-size:11px;color:var(--green);font-weight:700;">QR Scanner + Pay Now Button Sent (' + esc(m.selectedPlan || 'Plan') + ')</div>' : '') +
+          (m.sendScanner ? '<div style="margin-top:6px;font-size:12px;color:var(--green-text);font-weight:700;">QR Scanner + Pay Now Button Sent (' + esc(m.selectedPlan || 'Plan') + ')</div>' : '') +
         '</div>'
       ).join('');
       box.scrollTop = box.scrollHeight;
@@ -1258,9 +1770,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       if (!state.broadcasts.length) { box.innerHTML = ''; return; }
       box.innerHTML = '<div class="card"><h3 class="card-title" style="margin-bottom:8px;">Recent Broadcasts</h3>' +
         state.broadcasts.slice(0, 6).map(b =>
-          '<div style="padding:8px 0;border-top:1px solid var(--border);font-size:12px;">' +
-            '<strong>' + esc(b.audience.toUpperCase()) + '</strong> &middot; <span class="mono">Sent: ' + esc(String(b.sentCount)) + '/' + esc(String(b.totalTargets)) + '</span>' +
-            '<div style="color:var(--muted);margin-top:3px;">' + esc((b.text || '').slice(0, 120)) + '</div>' +
+          '<div class="list-row">' +
+            '<div class="row-between"><strong style="color:var(--ink);font-weight:700;">' + esc(b.audience.toUpperCase()) + '</strong><span class="status-txt st-tg mono">Sent: ' + esc(String(b.sentCount)) + '/' + esc(String(b.totalTargets)) + '</span></div>' +
+            '<div style="color:var(--muted);margin-top:4px;font-weight:500;">' + esc((b.text || '').slice(0, 120)) + '</div>' +
           '</div>'
         ).join('') + '</div>';
     }
@@ -1339,10 +1851,10 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         const rbox = document.getElementById('trainReplyBox');
         rbox.classList.remove('hidden');
         const changes = Array.isArray(res.changesSummary) ? res.changesSummary : [];
-        rbox.innerHTML = '<div style="margin-top:10px;padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-strong);font-size:13px;">' +
-          '<div style="color:var(--green);font-weight:700;margin-bottom:4px;">Live Bot Updated</div>' +
-          '<div style="color:var(--ink);">' + esc(res.assistantReply || 'Changes applied.') + '</div>' +
-          (changes.length ? '<ul style="margin:8px 0 0;padding-left:18px;color:var(--muted);font-size:12px;">' + changes.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>' : '') +
+        rbox.innerHTML = '<div style="margin-top:12px;padding:14px;border-radius:12px;background:var(--green-dim);border:1px solid var(--green-border);font-size:13px;">' +
+          '<div style="color:var(--green-text);font-weight:700;margin-bottom:4px;">Live Bot Updated</div>' +
+          '<div style="color:var(--ink);font-weight:500;">' + esc(res.assistantReply || 'Changes applied.') + '</div>' +
+          (changes.length ? '<ul style="margin:8px 0 0;padding-left:18px;color:var(--ink-2);font-size:12.5px;font-weight:500;">' + changes.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>' : '') +
         '</div>';
         showToast('AI training live bot me apply ho gayi!');
         await refreshAll(false);
@@ -1401,12 +1913,12 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         return;
       }
       box.innerHTML = doubts.map((d, idx) =>
-        '<div style="padding:10px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:var(--surface-2);">' +
+        '<div class="doubt-row-box">' +
           '<div class="row-between">' +
-            '<strong style="font-size:13px;color:var(--ink);">' + esc(d.question) + '</strong>' +
+            '<strong style="font-size:13.5px;font-weight:700;color:var(--ink);">' + esc(d.question) + '</strong>' +
             '<button type="button" class="btn btn-red btn-sm" onclick="removeDoubt(' + idx + ')">Delete</button>' +
           '</div>' +
-          '<div style="font-size:12px;color:var(--ink-2);margin-top:4px;line-height:1.45;">' + esc(d.answer) + '</div>' +
+          '<div style="font-size:13px;font-weight:500;color:var(--ink-2);margin-top:5px;line-height:1.5;">' + esc(d.answer) + '</div>' +
         '</div>'
       ).join('');
     }
@@ -1435,9 +1947,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         return;
       }
       box.innerHTML = state.trainingLogs.slice(0, 10).map(l =>
-        '<div style="padding:9px 0;border-top:1px solid var(--border);font-size:12px;">' +
-          '<div class="row-between"><strong style="color:var(--ink);">' + esc(l.source) + '</strong><span class="mono" style="color:var(--muted);">' + esc(fmtTime(l.createdAt)) + '</span></div>' +
-          '<div style="color:var(--ink-2);margin-top:3px;">' + esc(l.summary || l.learnedStyle || '') + '</div>' +
+        '<div class="list-row">' +
+          '<div class="row-between"><strong style="color:var(--ink);font-weight:700;">' + esc(l.source) + '</strong><span class="mono" style="color:var(--muted);font-size:12px;font-weight:500;">' + esc(fmtTime(l.createdAt)) + '</span></div>' +
+          '<div style="color:var(--ink-2);margin-top:4px;font-weight:500;">' + esc(l.summary || l.learnedStyle || '') + '</div>' +
         '</div>'
       ).join('');
     }
@@ -1493,17 +2005,17 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const box = document.getElementById('plansEditor');
       const plans = (state.config && state.config.plans) || [];
       box.innerHTML = plans.map((pl, idx) =>
-        '<div style="padding:12px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:var(--surface-2);">' +
+        '<div class="plan-row-box">' +
           '<div class="grid-2" style="margin-bottom:8px;">' +
             '<input type="text" value="' + esc(pl.title) + '" onchange="updatePlanField(' + idx + ', &quot;title&quot;, this.value)" placeholder="Plan Title" />' +
             '<input type="number" class="mono" value="' + esc(String(pl.priceInr)) + '" onchange="updatePlanField(' + idx + ', &quot;priceInr&quot;, Number(this.value))" placeholder="Price INR" />' +
           '</div>' +
-          '<div class="grid-2" style="margin-bottom:8px;">' +
+          '<div class="grid-2" style="margin-bottom:10px;">' +
             '<input type="text" value="' + esc(pl.duration) + '" onchange="updatePlanField(' + idx + ', &quot;duration&quot;, this.value)" placeholder="Duration" />' +
             '<input type="text" value="' + esc(pl.targetAudience || '') + '" onchange="updatePlanField(' + idx + ', &quot;targetAudience&quot;, this.value)" placeholder="Target Audience" />' +
           '</div>' +
           '<div class="row-between">' +
-            '<label style="font-size:12px;font-weight:600;color:var(--ink-2);display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);" ' + (pl.active ? 'checked' : '') + ' onchange="updatePlanField(' + idx + ', &quot;active&quot;, this.checked)" /> Active Plan</label>' +
+            '<label style="font-size:12.5px;font-weight:600;color:var(--ink-2);display:inline-flex;align-items:center;gap:7px;cursor:pointer;"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);" ' + (pl.active ? 'checked' : '') + ' onchange="updatePlanField(' + idx + ', &quot;active&quot;, this.checked)" /> Active Plan</label>' +
             '<button type="button" class="btn btn-red btn-sm" onclick="removePlan(' + idx + ')">Remove</button>' +
           '</div>' +
         '</div>'
@@ -1653,8 +2165,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const snapPlans = snap && snap.config && Array.isArray(snap.config.plans) ? snap.config.plans.length : 0;
       const hasQr = Boolean(snap && snap.customScannerDataUrl);
       box.innerHTML =
-        '<div>Upstash Cloud Sync: <strong style="color:' + (cloudActive ? 'var(--green)' : 'var(--amber)') + '">' + (cloudActive ? 'ACTIVE (Server Auto-Boot Sync)' : 'Not Set (Using Phone Auto-Restore)') + '</strong></div>' +
-        '<div>Phone Local Snapshot: <strong style="color:' + (snap ? 'var(--green)' : 'var(--muted)') + '">' +
+        '<div>Upstash Cloud Sync: <strong style="color:' + (cloudActive ? 'var(--green-text)' : 'var(--amber-text)') + '">' + (cloudActive ? 'ACTIVE (Server Auto-Boot Sync)' : 'Not Set (Using Phone Auto-Restore)') + '</strong></div>' +
+        '<div>Phone Local Snapshot: <strong style="color:' + (snap ? 'var(--green-text)' : 'var(--muted)') + '">' +
         (snap ? ('Saved (' + snapPlans + ' Plans' + (hasQr ? ' + Custom QR' : '') + ' · ' + fmtTime(snap.savedAt) + ')') : 'Waiting for first sync...') +
         '</strong></div>';
     }
@@ -1736,7 +2248,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       if (!state.health || !state.status) {
         dot.className = 'conn-dot offline';
         connText.textContent = 'Offline / Check Server URL';
-        box.innerHTML = '<span style="color:var(--red);font-weight:700;">Server connect nahi ho raha.</span> Upar sahi Render URL daalkar Connect dabayein.';
+        box.innerHTML = '<div class="notice-box" style="margin-top:0;"><strong>Server connect nahi ho raha.</strong> Upar sahi Render URL daalkar Connect dabayein.</div>';
         renderBackupStatus();
         return;
       }
@@ -1746,25 +2258,25 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const activeKeyCount = typeof state.status.geminiActiveKeysCount === 'number' ? state.status.geminiActiveKeysCount : null;
       const keySummary = Array.isArray(state.status.geminiKeySummary) ? state.status.geminiKeySummary : [];
       const keyHtml = keyCount === null ? '' :
-        '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);font-size:12px;">' +
-          '<div>AI Rotation Slots: <strong style="color:' + (activeKeyCount > 0 ? 'var(--green)' : 'var(--red)') + '">' + esc(String(keyCount)) + ' loaded · ' + esc(String(activeKeyCount || 0)) + ' ready</strong></div>' +
+        '<div class="status-info-box">' +
+          '<div style="font-weight:600;color:var(--ink);">AI Rotation Slots: <strong style="color:' + (activeKeyCount > 0 ? 'var(--green-text)' : 'var(--red-text)') + '">' + esc(String(keyCount)) + ' loaded · ' + esc(String(activeKeyCount || 0)) + ' ready</strong></div>' +
           (keySummary.length
-            ? '<div style="margin-top:4px;display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted);" class="mono">' +
+            ? '<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);" class="mono">' +
               keySummary.map(function (k) {
-                const c = k.state === 'ready' ? 'var(--green)' : (k.state === 'auth_error' ? 'var(--red)' : 'var(--amber)');
-                return '<div>K' + esc(String(k.slot)) + ' (' + esc(k.varName) + '): <span style="color:' + c + '">' + esc(k.note) + '</span></div>';
+                const c = k.state === 'ready' ? 'var(--green-text)' : (k.state === 'auth_error' ? 'var(--red-text)' : 'var(--amber-text)');
+                return '<div>K' + esc(String(k.slot)) + ' (' + esc(k.varName) + '): <strong style="color:' + c + '">' + esc(k.note) + '</strong></div>';
               }).join('') +
               '</div>'
             : '') +
         '</div>';
       box.innerHTML =
-        '<div>Server Status: <strong style="color:var(--green)">ONLINE</strong> &middot; <span class="mono">Uptime ' + esc(String(state.health.uptimeSeconds || 0)) + 's</span></div>' +
-        '<div>Telegram Bot: <strong>' + esc(state.status.connected ? (state.status.botUsername || 'Connected') : 'Not Connected') + '</strong></div>' +
-        '<div>Delivery Mode: <strong>' + (state.status.webhookEnabled ? '24/7 Auto-Wakeup Webhook' : 'Live Polling') + '</strong></div>' +
-        '<div>Handled Messages: <strong class="mono">' + esc(String(state.status.handledTelegramMessages || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span style="color:var(--muted);font-weight:500;">Server Status</span><span><strong class="status-txt st-approved">ONLINE</strong> <span class="mono" style="color:var(--muted);font-size:12px;margin-left:6px;">Uptime ' + esc(String(state.health.uptimeSeconds || 0)) + 's</span></span></div>' +
+        '<div class="kv-row"><span style="color:var(--muted);font-weight:500;">Telegram Bot</span><strong style="color:var(--ink);">' + esc(state.status.connected ? (state.status.botUsername || 'Connected') : 'Not Connected') + '</strong></div>' +
+        '<div class="kv-row"><span style="color:var(--muted);font-weight:500;">Delivery Mode</span><strong style="color:var(--ink);">' + (state.status.webhookEnabled ? '24/7 Auto-Wakeup Webhook' : 'Live Polling') + '</strong></div>' +
+        '<div class="kv-row"><span style="color:var(--muted);font-weight:500;">Handled Messages</span><strong class="mono" style="color:var(--ink);">' + esc(String(state.status.handledTelegramMessages || 0)) + '</strong></div>' +
         keyHtml +
-        (state.status.lastError ? '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--red-dim);color:#fca5a5;font-size:12px;">Notice: ' + esc(state.status.lastError) + '</div>' : '') +
-        (state.status.webhookUrl ? '<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
+        (state.status.lastError ? '<div class="notice-box">Notice: ' + esc(state.status.lastError) + '</div>' : '') +
+        (state.status.webhookUrl ? '<div class="mono" style="font-size:11.5px;font-weight:500;color:var(--muted);margin-top:8px;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
       renderBackupStatus();
     }
 
@@ -1881,7 +2393,7 @@ export function generateHopWebLauncherHtml(renderUrl = 'https://ai-deva-bot.onre
   <title>Admin Panel Launcher</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body { width: 100%; height: 100%; background: #080c14; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
+    html, body { width: 100%; height: 100%; background: #F5F7FA; color: #172033; font-family: 'Inter', system-ui, -apple-system, sans-serif; overflow: hidden; }
     iframe { width: 100%; height: 100%; border: none; display: block; }
   </style>
 </head>
