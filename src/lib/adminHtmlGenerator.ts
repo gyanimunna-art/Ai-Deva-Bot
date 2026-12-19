@@ -1742,11 +1742,27 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       }
       dot.className = 'conn-dot online';
       connText.textContent = (state.status.connected ? (state.status.botUsername || 'Bot Live') : 'Connected') + ' · ' + (state.status.webhookEnabled ? 'Webhook 24/7' : 'Live Polling');
+      const keyCount = typeof state.status.geminiKeyCount === 'number' ? state.status.geminiKeyCount : null;
+      const activeKeyCount = typeof state.status.geminiActiveKeysCount === 'number' ? state.status.geminiActiveKeysCount : null;
+      const keySummary = Array.isArray(state.status.geminiKeySummary) ? state.status.geminiKeySummary : [];
+      const keyHtml = keyCount === null ? '' :
+        '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);font-size:12px;">' +
+          '<div>AI Rotation Slots: <strong style="color:' + (activeKeyCount > 0 ? 'var(--green)' : 'var(--red)') + '">' + esc(String(keyCount)) + ' loaded · ' + esc(String(activeKeyCount || 0)) + ' ready</strong></div>' +
+          (keySummary.length
+            ? '<div style="margin-top:4px;display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted);" class="mono">' +
+              keySummary.map(function (k) {
+                const c = k.state === 'ready' ? 'var(--green)' : (k.state === 'auth_error' ? 'var(--red)' : 'var(--amber)');
+                return '<div>K' + esc(String(k.slot)) + ' (' + esc(k.varName) + '): <span style="color:' + c + '">' + esc(k.note) + '</span></div>';
+              }).join('') +
+              '</div>'
+            : '') +
+        '</div>';
       box.innerHTML =
         '<div>Server Status: <strong style="color:var(--green)">ONLINE</strong> &middot; <span class="mono">Uptime ' + esc(String(state.health.uptimeSeconds || 0)) + 's</span></div>' +
         '<div>Telegram Bot: <strong>' + esc(state.status.connected ? (state.status.botUsername || 'Connected') : 'Not Connected') + '</strong></div>' +
         '<div>Delivery Mode: <strong>' + (state.status.webhookEnabled ? '24/7 Auto-Wakeup Webhook' : 'Live Polling') + '</strong></div>' +
         '<div>Handled Messages: <strong class="mono">' + esc(String(state.status.handledTelegramMessages || 0)) + '</strong></div>' +
+        keyHtml +
         (state.status.lastError ? '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--red-dim);color:#fca5a5;font-size:12px;">Notice: ' + esc(state.status.lastError) + '</div>' : '') +
         (state.status.webhookUrl ? '<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;word-break:break-all;">Webhook: ' + esc(state.status.webhookUrl) + '</div>' : '');
       renderBackupStatus();

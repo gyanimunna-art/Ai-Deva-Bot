@@ -75,7 +75,9 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 _NUMBERED_GEMINI_KEYS = [
     v.strip()
     for k, v in sorted(os.environ.items(), key=lambda kv: kv[0])
-    if re.fullmatch(r"GEMINI_API_KEY_?\\d+", k, re.I) and v.strip()
+    if re.fullmatch(r"GEMINI(?:_API)?_KEYS?(?:[_\\s-]?[A-Z0-9]+)?", k, re.I)
+    and not re.search(r"(?:_URL|_MODEL|_MODELS|_NAME|_COUNT|_ENABLED|_DIR|_PATH|_TIMEOUT|_HOST)$", k, re.I)
+    and v.strip()
 ]
 GEMINI_KEYS = [
     k.strip()
@@ -83,7 +85,7 @@ GEMINI_KEYS = [
         r"[,\\n;\\s]+",
         ",".join(filter(None, [os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEYS", ""), *_NUMBERED_GEMINI_KEYS])),
     )
-    if k.strip() and k.strip() != "MY_GEMINI_API_KEY"
+    if len(k.strip()) >= 15 and k.strip() != "MY_GEMINI_API_KEY"
 ]
 GEMINI_KEYS = list(dict.fromkeys(GEMINI_KEYS))
 OWNER_CHAT_ID = int(os.environ.get("OWNER_TELEGRAM_CHAT_ID", "0").strip() or "0")
@@ -99,14 +101,26 @@ BOT_CONFIG = ${toPythonLiteral(payload)}
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode=None)
 ai_clients = {k: genai.Client(api_key=k, http_options=types.HttpOptions(timeout=10_000)) for k in GEMINI_KEYS}
-key_cooldown_until = defaultdict(float)
+TEXT_MODEL_TIERS = ("gemini-4-hydrogen", "gemini-helium", "gemini-3.5-flash-lite")
+key_model_cooldown_until = defaultdict(float)
+key_auth_cooldown_until = defaultdict(float)
 key_rr_index = 0
 chat_memory = defaultdict(list)
 selected_plan_by_chat = {}
 pending_payments = {}
 awaiting_utr_by_chat = {}
 approved_chat_ids = set()
-hydrogen_cooldown_until = 0.0
+
+
+def parse_retry_cooldown_secs(err_s: str) -> float:
+    m = re.search(r"retry\\s+(?:in|after)\\s+(?:(\\d+)\\s*h)?\\s*(?:(\\d+)\\s*m)?\\s*(?:(\\d+(?:\\.\\d+)?)\\s*s)?", err_s, re.I)
+    if m and (m.group(1) or m.group(2) or m.group(3)):
+        total = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + float(m.group(3) or 0)
+        if total > 0:
+            return min(max(total + 5.0, 60.0), 3600.0)
+    if re.search(r"per\\s*day|daily|limit:\\s*(?:500|250|200|100|50|20)\\b", err_s, re.I):
+        return 2700.0
+    return 180.0
 
 
 def get_public_base_url() -> str:
@@ -434,49 +448,67 @@ def reply_to_customer_text(chat_id: int, user_text: str, is_voice: bool = False)
     prefix = "Customer (Voice Note)" if is_voice else "Customer"
     prompt = f"Conversation:\\n{transcript}\\n\\n{prefix}: {user_text}" if transcript else f"{prefix}: {user_text}"
 
-    global hydrogen_cooldown_until, key_rr_index
+    global key_rr_index
     reply = ""
     send_qr = False
     picked_plan = ""
-    models_to_try = ("gemini-3.5-flash-lite",) if time.time() < hydrogen_cooldown_until else ("gemini-4-hydrogen", "gemini-3.5-flash-lite")
     now_ts = time.time()
-    ordered_keys = [GEMINI_KEYS[(key_rr_index + i) % len(GEMINI_KEYS)] for i in range(len(GEMINI_KEYS))]
+    rotated = [GEMINI_KEYS[(key_rr_index + i) % len(GEMINI_KEYS)] for i in range(len(GEMINI_KEYS))]
     key_rr_index = (key_rr_index + 1) % len(GEMINI_KEYS)
-    available_keys = [k for k in ordered_keys if key_cooldown_until[k] <= now_ts] or ordered_keys
+    non_auth = [k for k in rotated if key_auth_cooldown_until[k] <= now_ts] or rotated
+    attempts = [
+        (k, m)
+        for m in TEXT_MODEL_TIERS
+        for k in non_auth
+        if key_model_cooldown_until[(k, m)] <= now_ts
+    ]
+    if not attempts:
+        best_pair = min(
+            ((k, m) for k in non_auth for m in TEXT_MODEL_TIERS),
+            key=lambda km: key_model_cooldown_until[km],
+        )
+        attempts = [best_pair]
+    auth_blocked = set()
     last_exc = None
-    for api_k in available_keys:
+    for api_k, model_name in attempts:
+        if api_k in auth_blocked:
+            continue
         client = ai_clients[api_k]
-        for model_name in models_to_try:
-            try:
-                cfg_kwargs = {
-                    "system_instruction": build_system_prompt(chat_id),
-                    "response_mime_type": "application/json",
-                }
-                if model_name == "gemini-4-hydrogen":
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-                parsed = json.loads((response.text or "{}").strip())
-                reply = str(parsed.get("reply", "")).strip()
-                send_qr = bool(parsed.get("sendScanner", False)) and (chat_id not in approved_chat_ids) and (not has_pending_payment(chat_id))
-                picked_plan = str(parsed.get("selectedPlan", "")).strip()
-                if picked_plan:
-                    selected_plan_by_chat[chat_id] = picked_plan
-                if reply:
-                    break
-            except Exception as exc:
-                last_exc = exc
-                err_s = str(exc)
-                if re.search(r"429|RESOURCE_EXHAUSTED|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b", err_s, re.I):
-                    key_cooldown_until[api_k] = time.time() + (1800.0 if re.search(r"401|403|INVALID", err_s, re.I) else 300.0)
-                    break
-                if model_name == "gemini-4-hydrogen":
-                    hydrogen_cooldown_until = time.time() + 600.0
-        if reply:
-            break
+        try:
+            cfg_kwargs = {
+                "system_instruction": build_system_prompt(chat_id),
+                "response_mime_type": "application/json",
+            }
+            if model_name == "gemini-4-hydrogen":
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            parsed = json.loads((response.text or "{}").strip())
+            reply = str(parsed.get("reply", "")).strip()
+            send_qr = bool(parsed.get("sendScanner", False)) and (chat_id not in approved_chat_ids) and (not has_pending_payment(chat_id))
+            picked_plan = str(parsed.get("selectedPlan", "")).strip()
+            if picked_plan:
+                selected_plan_by_chat[chat_id] = picked_plan
+            if reply:
+                key_model_cooldown_until.pop((api_k, model_name), None)
+                break
+        except Exception as exc:
+            last_exc = exc
+            err_s = str(exc)
+            if re.search(r"API_KEY_INVALID|API key not valid|invalid[_ ]api[_ ]key|PERMISSION_DENIED|UNAUTHENTICATED|\\b401\\b|\\b403\\b", err_s, re.I):
+                auth_blocked.add(api_k)
+                key_auth_cooldown_until[api_k] = time.time() + 3600.0
+                continue
+            if re.search(r"429|RESOURCE_EXHAUSTED|rate[_ ]limit|quota|per\\s*day|limit:\\s*\\d+", err_s, re.I):
+                key_model_cooldown_until[(api_k, model_name)] = time.time() + parse_retry_cooldown_secs(err_s)
+                continue
+            if re.search(r"\\b404\\b|not found|unsupported model|is not supported", err_s, re.I):
+                key_model_cooldown_until[(api_k, model_name)] = time.time() + 3600.0
+                continue
+            key_model_cooldown_until[(api_k, model_name)] = time.time() + 180.0
 
     if not reply:
         if last_exc:
@@ -508,9 +540,14 @@ def handle_voice_message(message):
         file_info = bot.get_file(file_obj.file_id)
         audio_bytes = bot.download_file(file_info.file_path)
         mime_type = getattr(file_obj, "mime_type", None) or "audio/ogg"
-        voice_model = "gemini-3.5-flash-lite" if time.time() < hydrogen_cooldown_until else "gemini-4-hydrogen"
-        active_k = next((k for k in GEMINI_KEYS if key_cooldown_until[k] <= time.time()), GEMINI_KEYS[0])
-        tr = ai_clients[active_k].models.generate_content(
+        now_v = time.time()
+        voice_models = ("gemini-4-hydrogen", "gemini-helium", "gemini-3.5-flash-lite")
+        voice_k = next((k for k in GEMINI_KEYS if key_auth_cooldown_until[k] <= now_v), GEMINI_KEYS[0])
+        voice_model = next(
+            (m for m in voice_models if key_model_cooldown_until[(voice_k, m)] <= now_v),
+            voice_models[0],
+        )
+        tr = ai_clients[voice_k].models.generate_content(
             model=voice_model,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
@@ -576,7 +613,7 @@ import { GoogleGenAI } from '@google/genai';
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const NUMBERED_GEMINI_KEYS = Object.entries(process.env)
-  .filter(([name, val]) => /^GEMINI_API_KEY_?\\d+$/i.test(name) && Boolean(val?.trim()))
+  .filter(([name, val]) => /^GEMINI(?:_API)?_KEYS?(?:[_\\s-]?[A-Z0-9]+)?$/i.test(name) && !/(?:_URL|_MODEL|_MODELS|_NAME|_COUNT|_ENABLED|_DIR|_PATH|_TIMEOUT|_HOST)$/i.test(name) && Boolean(val?.trim()))
   .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
   .map(([, val]) => val || '');
 const GEMINI_KEYS = Array.from(
@@ -585,7 +622,7 @@ const GEMINI_KEYS = Array.from(
       .join(',')
       .split(/[,\\n;\\s]+/)
       .map((s) => s.trim())
-      .filter((s) => s && s !== 'MY_GEMINI_API_KEY'),
+      .filter((s) => s.length >= 15 && s !== 'MY_GEMINI_API_KEY'),
   ),
 );
 const OWNER_CHAT_ID = Number(process.env.OWNER_TELEGRAM_CHAT_ID || 0);
@@ -610,15 +647,26 @@ const aiClients = new Map(
     }),
   ]),
 );
-const keyCooldownUntil = new Map();
+const TEXT_MODEL_TIERS = ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.5-flash-lite'];
+const keyModelCooldownUntil = new Map();
+const keyAuthCooldownUntil = new Map();
 let keyRoundRobin = 0;
 const memory = new Map();
 const selectedPlans = new Map();
 const pendingPayments = new Map();
 const awaitingUtr = new Map();
 const approvedChatIds = new Set();
-let hydrogenCooldownUntil = 0;
 let lastQuotaAlertAt = 0;
+
+function parseRetryCooldownMs(errMsg) {
+  const m = /retry\\s+(?:in|after)\\s+(?:(\\d+)\\s*h)?\\s*(?:(\\d+)\\s*m)?\\s*(?:(\\d+(?:\\.\\d+)?)\\s*s)?/i.exec(errMsg);
+  if (m && (m[1] || m[2] || m[3])) {
+    const total = (Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0)) * 1000;
+    if (total > 0) return Math.min(Math.max(total + 5000, 60000), 60 * 60 * 1000);
+  }
+  if (/per\\s*day|daily|limit:\\s*(?:500|250|200|100|50|20)\\b/i.test(errMsg)) return 45 * 60 * 1000;
+  return 3 * 60 * 1000;
+}
 
 const formatInr = (n) => '₹' + Math.round(Number(n) || 0).toLocaleString('en-IN');
 
@@ -924,83 +972,107 @@ async function replyToCustomer(chatId, text, isVoice = false) {
   let reply = '';
   let sendQr = false;
   let pickedPlan = '';
-  const modelsToTry =
-    Date.now() < hydrogenCooldownUntil
-      ? ['gemini-3.5-flash-lite']
-      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
   const nowMs = Date.now();
   const rotatedKeys = GEMINI_KEYS.map((_, idx) => GEMINI_KEYS[(keyRoundRobin + idx) % GEMINI_KEYS.length]);
   keyRoundRobin = (keyRoundRobin + 1) % GEMINI_KEYS.length;
-  const availableKeys = rotatedKeys.filter((k) => (keyCooldownUntil.get(k) || 0) <= nowMs);
-  const keysToTry = availableKeys.length ? availableKeys : rotatedKeys;
-  let lastErr = null;
-
-  for (const apiKey of keysToTry) {
-    const ai = aiClients.get(apiKey);
-    if (!ai) continue;
-    for (let i = 0; i < modelsToTry.length; i += 1) {
-      const modelName = modelsToTry[i];
-      const hasBackup = i < modelsToTry.length - 1;
-      const timeoutMs = modelName === 'gemini-4-hydrogen' && hasBackup ? 8000 : 18000;
-      try {
-        const response = await ai.interactions.create(
-          {
-            model: modelName,
-            input: prompt,
-            system_instruction: buildSystemInstruction(chatId),
-            store: false,
-            ...(modelName === 'gemini-4-hydrogen'
-              ? { generation_config: { thinking_level: 'low' } }
-              : {}),
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'object',
-                properties: {
-                  reply: { type: 'string' },
-                  sendScanner: { type: 'boolean' },
-                  selectedPlan: { type: 'string' },
-                },
-                required: ['reply', 'sendScanner', 'selectedPlan'],
-              },
-            },
-          },
-          { timeout_ms: timeoutMs, retries: { strategy: 'none' } },
-        );
-        const parsed = JSON.parse((response.output_text || '{}').trim());
-        reply = (parsed.reply || '').trim();
-        sendQr = Boolean(parsed.sendScanner) && !approvedChatIds.has(chatId) && !hasPendingPayment(chatId);
-        pickedPlan = String(parsed.selectedPlan || '').trim();
-        if (pickedPlan) selectedPlans.set(chatId, pickedPlan);
-        if (reply) break;
-      } catch (err) {
-        lastErr = err;
-        const errMsg = err instanceof Error ? err.message : String(err || '');
-        if (/429|RESOURCE_EXHAUSTED|Rate limit|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg)) {
-          keyCooldownUntil.set(
-            apiKey,
-            Date.now() + (/API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg) ? 30 * 60 * 1000 : 5 * 60 * 1000),
-          );
-          break;
-        }
-        if (modelName === 'gemini-4-hydrogen') {
-          hydrogenCooldownUntil = Date.now() + 15 * 60 * 1000;
+  const nonAuthKeys = rotatedKeys.filter((k) => (keyAuthCooldownUntil.get(k) || 0) <= nowMs);
+  const keysToTry = nonAuthKeys.length ? nonAuthKeys : rotatedKeys;
+  const attempts = [];
+  for (const m of TEXT_MODEL_TIERS) {
+    for (const k of keysToTry) {
+      if ((keyModelCooldownUntil.get(\`\${k}::\${m}\`) || 0) <= nowMs) {
+        attempts.push({ apiKey: k, modelName: m });
+      }
+    }
+  }
+  if (!attempts.length) {
+    let best = { apiKey: keysToTry[0], modelName: TEXT_MODEL_TIERS[0] };
+    let soonest = Infinity;
+    for (const k of keysToTry) {
+      for (const m of TEXT_MODEL_TIERS) {
+        const ts = keyModelCooldownUntil.get(\`\${k}::\${m}\`) || 0;
+        if (ts < soonest) {
+          soonest = ts;
+          best = { apiKey: k, modelName: m };
         }
       }
     }
-    if (reply) break;
+    attempts.push(best);
+  }
+  const authBlocked = new Set();
+  let lastErr = null;
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { apiKey, modelName } = attempts[i];
+    if (authBlocked.has(apiKey)) continue;
+    const ai = aiClients.get(apiKey);
+    if (!ai) continue;
+    const hasMore = i < attempts.length - 1;
+    const timeoutMs = hasMore ? 8000 : 18000;
+    try {
+      const response = await ai.interactions.create(
+        {
+          model: modelName,
+          input: prompt,
+          system_instruction: buildSystemInstruction(chatId),
+          store: false,
+          ...(modelName === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                reply: { type: 'string' },
+                sendScanner: { type: 'boolean' },
+                selectedPlan: { type: 'string' },
+              },
+              required: ['reply', 'sendScanner', 'selectedPlan'],
+            },
+          },
+        },
+        { timeout_ms: timeoutMs, retries: { strategy: 'none' } },
+      );
+      const parsed = JSON.parse((response.output_text || '{}').trim());
+      reply = (parsed.reply || '').trim();
+      sendQr = Boolean(parsed.sendScanner) && !approvedChatIds.has(chatId) && !hasPendingPayment(chatId);
+      pickedPlan = String(parsed.selectedPlan || '').trim();
+      if (pickedPlan) selectedPlans.set(chatId, pickedPlan);
+      if (reply) {
+        keyModelCooldownUntil.delete(\`\${apiKey}::\${modelName}\`);
+        break;
+      }
+    } catch (err) {
+      lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (/API_KEY_INVALID|API key not valid|invalid[_ ]api[_ ]key|PERMISSION_DENIED|UNAUTHENTICATED|\\b401\\b|\\b403\\b/i.test(errMsg)) {
+        authBlocked.add(apiKey);
+        keyAuthCooldownUntil.set(apiKey, Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      if (/429|RESOURCE_EXHAUSTED|Rate limit|rate_limit|quota|per\\s*day|limit:\\s*\\d+/i.test(errMsg)) {
+        keyModelCooldownUntil.set(\`\${apiKey}::\${modelName}\`, Date.now() + parseRetryCooldownMs(errMsg));
+        continue;
+      }
+      if (/\\b404\\b|not found|unsupported model|is not supported/i.test(errMsg)) {
+        keyModelCooldownUntil.set(\`\${apiKey}::\${modelName}\`, Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      keyModelCooldownUntil.set(\`\${apiKey}::\${modelName}\`, Date.now() + 3 * 60 * 1000);
+    }
   }
 
   if (!reply) {
     const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || '');
     if (lastErr) console.error('AI error:', errMsg);
-    const isQuotaOrAuth = /429|RESOURCE_EXHAUSTED|Rate limit|quota|API_KEY_INVALID|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg);
+    const isQuotaOrAuth = /429|RESOURCE_EXHAUSTED|Rate limit|rate_limit|quota|per\\s*day|limit:\\s*\\d+|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|\\b401\\b|\\b403\\b/i.test(errMsg);
     if (isQuotaOrAuth && OWNER_CHAT_ID && Date.now() - lastQuotaAlertAt > 15 * 60 * 1000) {
       lastQuotaAlertAt = Date.now();
       await bot.sendMessage(
         OWNER_CHAT_ID,
-        '[Admin Alert] Sabhi Gemini AI keys ki quota limit full ya key invalid hai (429/Auth). Render Environment me comma-separated extra GEMINI_API_KEY daalein.\\n\\n' + errMsg.slice(0, 220),
+        '[Admin Alert] Sabhi Gemini AI keys/models ki quota limit full ya key invalid hai (429/Auth). Loaded keys: ' + GEMINI_KEYS.length + '\\n\\n' + errMsg.slice(0, 220),
       ).catch(() => {});
     }
     reply = isQuotaOrAuth

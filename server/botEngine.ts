@@ -595,30 +595,53 @@ function addTrainingLog(entry: TrainingSessionLog) {
 }
 
 // ============================================================================
-// Shared Gemini Clients with Multi-Key Rotation & Fast Failover
+// Shared Gemini Clients with True Round-Robin Multi-Key & Multi-Model Rotation
 // ============================================================================
+
+type GeminiTextModel = 'gemini-4-hydrogen' | 'gemini-helium' | 'gemini-3.5-flash-lite';
+const TEXT_MODEL_TIERS: readonly GeminiTextModel[] = [
+  'gemini-4-hydrogen',
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+];
+
+interface GeminiKeyEntry {
+  key: string;
+  varName: string;
+  slot: number;
+}
 
 const aiClientsByKey = new Map<string, GoogleGenAI>();
 const audioAiClientsByKey = new Map<string, GoogleGenAI>();
-const keyQuotaCooldownUntil = new Map<string, number>();
+const keyModelCooldownUntil = new Map<string, number>();
 const keyAuthCooldownUntil = new Map<string, number>();
-let hydrogenCooldownUntil = 0;
+const keyLastReason = new Map<string, string>();
+let keyRoundRobinIndex = 0;
 
-function isHydrogenBypassError(err: unknown): boolean {
+function keyModelId(apiKey: string, model: string): string {
+  return `${apiKey}::${model}`;
+}
+
+function isTransientOrTimeoutError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /429|RESOURCE_EXHAUSTED|Rate limit|quota|timed out|timeout|aborted|ContinuationInterruptedError|ECONNRESET|ETIMEDOUT|500|502|503|504|unavailable/i.test(
+  return /timed out|timeout|aborted|ContinuationInterruptedError|ECONNRESET|ETIMEDOUT|\b500\b|\b502\b|\b503\b|\b504\b|unavailable|overloaded/i.test(
     msg,
   );
 }
 
+function isModelUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b404\b|not found|unsupported model|model .* not available|is not supported/i.test(msg);
+}
+
 function isQuotaOrRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /429|RESOURCE_EXHAUSTED|Rate limit|quota/i.test(msg);
+  return /429|RESOURCE_EXHAUSTED|Rate limit|rate_limit|quota|per\s*day|limit:\s*\d+/i.test(msg);
 }
 
 function isAuthOrConfigError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /API_KEY_INVALID|PERMISSION_DENIED|invalid api key|unauthorized|GEMINI_API_KEY is not configured|\b401\b|\b403\b/i.test(
+  return /API_KEY_INVALID|API key not valid|invalid[_ ]api[_ ]key|PERMISSION_DENIED|UNAUTHENTICATED|unauthorized|GEMINI_API_KEY is not configured|\b401\b|\b403\b/i.test(
     msg,
   );
 }
@@ -627,43 +650,139 @@ function isFatalAiConfigOrQuotaError(err: unknown): boolean {
   return isQuotaOrRateLimitError(err) || isAuthOrConfigError(err);
 }
 
-function getConfiguredGeminiKeys(): string[] {
-  const numberedKeys = Object.entries(process.env)
-    .filter(([name, val]) => /^GEMINI_API_KEY_?\d+$/i.test(name) && Boolean(val?.trim()))
-    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
-    .map(([, val]) => val ?? '');
-
-  const rawCombined = [
-    process.env.GEMINI_API_KEY ?? '',
-    process.env.GEMINI_API_KEYS ?? '',
-    ...numberedKeys,
-  ].join(',');
-
-  const parts = rawCombined
-    .split(/[\s,;]+/)
-    .map((s) => s.trim())
-    .filter((s) => Boolean(s) && s !== 'MY_GEMINI_API_KEY');
-  const unique: string[] = [];
-  for (const k of parts) {
-    if (!unique.includes(k)) unique.push(k);
+function parseRetryCooldownMs(errMsg: string): number {
+  const match =
+    /retry\s+(?:in|after)\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+(?:\.\d+)?)\s*s)?/i.exec(
+      errMsg,
+    );
+  if (match && (match[1] || match[2] || match[3])) {
+    const totalMs =
+      (Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0)) * 1000;
+    if (totalMs > 0) {
+      return Math.min(Math.max(totalMs + 5000, 60_000), 60 * 60 * 1000);
+    }
   }
-  return unique;
+  if (/per\s*day|daily|limit:\s*(?:500|250|200|100|50|20)\b/i.test(errMsg)) {
+    return 45 * 60 * 1000;
+  }
+  return 3 * 60 * 1000;
 }
 
-function getOrderedGeminiKeysForRequest(): string[] {
-  const all = getConfiguredGeminiKeys();
+function formatCooldownShort(ms: number): string {
+  const mins = Math.max(1, Math.ceil(ms / 60_000));
+  return mins >= 60 ? `${Math.round((mins / 60) * 10) / 10}h` : `${mins}m`;
+}
+
+function isGeminiKeyEnvName(name: string): boolean {
+  if (!/^GEMINI(?:_API)?_KEYS?(?:[_\s-]?[A-Z0-9]+)?$/i.test(name)) return false;
+  if (/(?:_URL|_MODEL|_MODELS|_NAME|_COUNT|_ENABLED|_DIR|_PATH|_TIMEOUT|_HOST)$/i.test(name)) {
+    return false;
+  }
+  return true;
+}
+
+function getConfiguredGeminiKeyEntries(): GeminiKeyEntry[] {
+  const candidates = Object.entries(process.env)
+    .filter(([name, val]) => isGeminiKeyEnvName(name) && Boolean(val?.trim()))
+    .sort(([a], [b]) => {
+      const rank = (k: string) =>
+        /^GEMINI_API_KEY$/i.test(k) ? 0 : /^GEMINI_API_KEYS$/i.test(k) ? 1 : 2;
+      const diff = rank(a) - rank(b);
+      return diff !== 0 ? diff : a.localeCompare(b, undefined, { numeric: true });
+    });
+
+  const seen = new Set<string>();
+  const entries: GeminiKeyEntry[] = [];
+
+  for (const [varName, rawVal] of candidates) {
+    const parts = String(rawVal ?? '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 15 && s !== 'MY_GEMINI_API_KEY');
+    parts.forEach((keyVal, idx) => {
+      if (seen.has(keyVal)) return;
+      seen.add(keyVal);
+      const label = parts.length > 1 ? `${varName}#${idx + 1}` : varName;
+      entries.push({
+        key: keyVal,
+        varName: label,
+        slot: entries.length + 1,
+      });
+    });
+  }
+  return entries;
+}
+
+function getGeminiKeyDiagnostics(): {
+  geminiKeyCount: number;
+  geminiActiveKeysCount: number;
+  geminiKeyVarNames: string[];
+  geminiKeySummary: Array<{
+    slot: number;
+    varName: string;
+    state: 'ready' | 'cooldown' | 'auth_error';
+    note: string;
+  }>;
+} {
+  const entries = getConfiguredGeminiKeyEntries();
+  const now = Date.now();
+  const summary = entries.map((entry) => {
+    const authUntil = keyAuthCooldownUntil.get(entry.key) ?? 0;
+    if (authUntil > now) {
+      return {
+        slot: entry.slot,
+        varName: entry.varName,
+        state: 'auth_error' as const,
+        note: `Auth/Invalid (${formatCooldownShort(authUntil - now)} left)`,
+      };
+    }
+    const readyModels = TEXT_MODEL_TIERS.filter(
+      (m) => (keyModelCooldownUntil.get(keyModelId(entry.key, m)) ?? 0) <= now,
+    );
+    if (readyModels.length > 0) {
+      const last = keyLastReason.get(entry.key);
+      return {
+        slot: entry.slot,
+        varName: entry.varName,
+        state: 'ready' as const,
+        note:
+          readyModels.length === TEXT_MODEL_TIERS.length
+            ? last || 'Ready (3 models)'
+            : `Ready (${readyModels.length}/${TEXT_MODEL_TIERS.length} models)`,
+      };
+    }
+    const soonest = Math.min(
+      ...TEXT_MODEL_TIERS.map((m) => keyModelCooldownUntil.get(keyModelId(entry.key, m)) ?? 0),
+    );
+    return {
+      slot: entry.slot,
+      varName: entry.varName,
+      state: 'cooldown' as const,
+      note: `429 cooldown (${formatCooldownShort(Math.max(0, soonest - now))} left)`,
+    };
+  });
+
+  return {
+    geminiKeyCount: entries.length,
+    geminiActiveKeysCount: summary.filter((s) => s.state === 'ready').length,
+    geminiKeyVarNames: entries.map((e) => e.varName),
+    geminiKeySummary: summary,
+  };
+}
+
+function getRotatedGeminiEntries(): GeminiKeyEntry[] {
+  const all = getConfiguredGeminiKeyEntries();
   if (all.length === 0) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
     );
   }
+  const start = keyRoundRobinIndex % all.length;
+  keyRoundRobinIndex = (keyRoundRobinIndex + 1) % all.length;
+  const rotated = all.map((_, idx) => all[(start + idx) % all.length]);
   const now = Date.now();
-  const ready = all.filter(
-    (k) => (keyAuthCooldownUntil.get(k) ?? 0) <= now && (keyQuotaCooldownUntil.get(k) ?? 0) <= now,
-  );
-  if (ready.length > 0) return ready;
-  const nonAuth = all.filter((k) => (keyAuthCooldownUntil.get(k) ?? 0) <= now);
-  return nonAuth.length > 0 ? nonAuth : all;
+  const nonAuth = rotated.filter((e) => (keyAuthCooldownUntil.get(e.key) ?? 0) <= now);
+  return nonAuth.length > 0 ? nonAuth : rotated;
 }
 
 function getAiClientForKey(apiKey: string): GoogleGenAI {
@@ -712,70 +831,112 @@ async function createInteractionWithFailover(
   timeoutMs: number,
   label: string,
 ): Promise<{ output_text?: string }> {
-  const keys = getOrderedGeminiKeysForRequest();
-  let lastErr: unknown;
+  const entries = getRotatedGeminiEntries();
+  const now = Date.now();
+  const authBlocked = new Set<string>();
+  const attempts: Array<{ entry: GeminiKeyEntry; model: GeminiTextModel }> = [];
 
-  for (let kIdx = 0; kIdx < keys.length; kIdx += 1) {
-    const apiKey = keys[kIdx];
-    const hasNextKey = kIdx < keys.length - 1;
-    const ai = getAiClientForKey(apiKey);
-    const modelsToTry: Array<'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'> =
-      Date.now() < hydrogenCooldownUntil
-        ? ['gemini-3.5-flash-lite']
-        : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
-
-    for (let i = 0; i < modelsToTry.length; i += 1) {
-      const model = modelsToTry[i];
-      const hasBackupModel = i < modelsToTry.length - 1;
-      const attemptTimeoutMs =
-        model === 'gemini-4-hydrogen' && hasBackupModel
-          ? timeoutMs > 25000
-            ? Math.min(timeoutMs, 15000)
-            : Math.min(timeoutMs, 8000)
-          : Math.max(timeoutMs, 35000);
-
-      try {
-        const requestPayload = {
-          ...params,
-          model,
-          store: false,
-          stream: false,
-          ...(model === 'gemini-4-hydrogen'
-            ? { generation_config: { thinking_level: 'low' as const } }
-            : {}),
-        } as InteractionCreateParams;
-        // Disable SDK internal 32s retry loop so 429/timeout fails over or rotates key immediately (<1s)
-        const result = (await withTimeout(
-          ai.interactions.create(requestPayload, {
-            timeout_ms: attemptTimeoutMs,
-            retries: { strategy: 'none' },
-          }),
-          attemptTimeoutMs + 500,
-          `${label} (${model})`,
-        )) as { output_text?: string };
-        return result;
-      } catch (err) {
-        lastErr = err;
-        if (isAuthOrConfigError(err)) {
-          keyAuthCooldownUntil.set(apiKey, Date.now() + 60 * 60 * 1000);
-          break; // rotate to next key immediately
-        }
-        if (model === 'gemini-4-hydrogen' && isHydrogenBypassError(err)) {
-          const cooldownMs = isQuotaOrRateLimitError(err) ? 15 * 60 * 1000 : 10 * 60 * 1000;
-          hydrogenCooldownUntil = Date.now() + cooldownMs;
-        }
-        if (model === 'gemini-3.5-flash-lite' && isQuotaOrRateLimitError(err)) {
-          keyQuotaCooldownUntil.set(apiKey, Date.now() + 15 * 60 * 1000);
-        }
-        if (!hasBackupModel && !hasNextKey) {
-          console.error(
-            `${label} exhausted all Gemini keys/models (${model}):`,
-            err instanceof Error ? err.message.slice(0, 220) : String(err),
-          );
-        }
+  // Model-tier major + round-robin keys so every key shares load evenly and one key's
+  // cooldown NEVER blocks another key or another model pool.
+  for (const model of TEXT_MODEL_TIERS) {
+    for (const entry of entries) {
+      if ((keyModelCooldownUntil.get(keyModelId(entry.key, model)) ?? 0) <= now) {
+        attempts.push({ entry, model });
       }
     }
   }
+
+  // If every (key, model) pair is currently cooled down, retry only the single soonest-expiring pair
+  // so dead/quota-exhausted keys aren't slammed repeatedly while still allowing early recovery.
+  if (attempts.length === 0) {
+    let bestEntry = entries[0];
+    let bestModel: GeminiTextModel = TEXT_MODEL_TIERS[0];
+    let soonestTs = Number.POSITIVE_INFINITY;
+    for (const entry of entries) {
+      for (const model of TEXT_MODEL_TIERS) {
+        const ts = keyModelCooldownUntil.get(keyModelId(entry.key, model)) ?? 0;
+        if (ts < soonestTs) {
+          soonestTs = ts;
+          bestEntry = entry;
+          bestModel = model;
+        }
+      }
+    }
+    attempts.push({ entry: bestEntry, model: bestModel });
+  }
+
+  let lastErr: unknown;
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { entry, model } = attempts[i];
+    if (authBlocked.has(entry.key)) continue;
+
+    const hasMore = i < attempts.length - 1;
+    const ai = getAiClientForKey(entry.key);
+    const attemptTimeoutMs = hasMore
+      ? timeoutMs > 25000
+        ? Math.min(timeoutMs, 12000)
+        : Math.min(timeoutMs, 8000)
+      : Math.max(timeoutMs, 24000);
+
+    try {
+      const requestPayload = {
+        ...params,
+        model,
+        store: false,
+        stream: false,
+        ...(model === 'gemini-4-hydrogen'
+          ? { generation_config: { thinking_level: 'low' as const } }
+          : {}),
+      } as InteractionCreateParams;
+      // Disable SDK internal 32s retry loop so 429/timeout rotates key or model immediately (<1s)
+      const result = (await withTimeout(
+        ai.interactions.create(requestPayload, {
+          timeout_ms: attemptTimeoutMs,
+          retries: { strategy: 'none' },
+        }),
+        attemptTimeoutMs + 500,
+        `${label} [K${entry.slot}:${model}]`,
+      )) as { output_text?: string };
+      keyModelCooldownUntil.delete(keyModelId(entry.key, model));
+      keyLastReason.set(entry.key, `Active (${model})`);
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err ?? '');
+      if (isAuthOrConfigError(err)) {
+        authBlocked.add(entry.key);
+        keyAuthCooldownUntil.set(entry.key, Date.now() + 60 * 60 * 1000);
+        keyLastReason.set(entry.key, '401/403 Auth Invalid');
+        console.warn(`[Gemini K${entry.slot} ${entry.varName}] Auth error, cooling key 60m:`, errMsg.slice(0, 140));
+        continue;
+      }
+      if (isQuotaOrRateLimitError(err)) {
+        const cdMs = parseRetryCooldownMs(errMsg);
+        keyModelCooldownUntil.set(keyModelId(entry.key, model), Date.now() + cdMs);
+        keyLastReason.set(entry.key, `429 ${model} (${formatCooldownShort(cdMs)})`);
+        console.warn(
+          `[Gemini K${entry.slot} ${entry.varName}] 429 on ${model}, rotating (cooldown ${formatCooldownShort(cdMs)}).`,
+        );
+        continue;
+      }
+      if (isModelUnavailableError(err)) {
+        keyModelCooldownUntil.set(keyModelId(entry.key, model), Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      if (isTransientOrTimeoutError(err)) {
+        keyModelCooldownUntil.set(keyModelId(entry.key, model), Date.now() + 3 * 60 * 1000);
+        keyLastReason.set(entry.key, `Timeout/Net ${model}`);
+        continue;
+      }
+      keyLastReason.set(entry.key, `Err ${model}`);
+    }
+  }
+
+  console.error(
+    `${label} exhausted ${attempts.length} Gemini attempts across ${entries.length} keys:`,
+    lastErr instanceof Error ? lastErr.message.slice(0, 220) : String(lastErr),
+  );
   throw lastErr instanceof Error ? lastErr : new Error(`${label} failed on all Gemini models.`);
 }
 
@@ -817,16 +978,21 @@ export async function transcribeAudioBase64(
   mimeType: string,
 ): Promise<string> {
   const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
+  const transcribeModel = 'gemini-3.5-transcribe';
+  const now = Date.now();
 
-  // Primary: gemini-3.5-transcribe via v1beta Interactions API
-  const keys = getOrderedGeminiKeysForRequest();
-  for (const apiKey of keys) {
+  // Primary: gemini-3.5-transcribe via v1beta Interactions API with per-(key, model) cooldowns
+  const entries = getRotatedGeminiEntries();
+  const readyEntries = entries.filter(
+    (e) => (keyModelCooldownUntil.get(keyModelId(e.key, transcribeModel)) ?? 0) <= now,
+  );
+  for (const entry of readyEntries) {
     try {
-      const audioAi = getAudioAiClientForKey(apiKey);
+      const audioAi = getAudioAiClientForKey(entry.key);
       const interaction = await withTimeout(
         audioAi.interactions.create(
           {
-            model: 'gemini-3.5-transcribe',
+            model: transcribeModel,
             input: [
               {
                 type: 'audio',
@@ -843,17 +1009,27 @@ export async function transcribeAudioBase64(
           { timeout_ms: 12000, retries: { strategy: 'none' } },
         ),
         12500,
-        'Audio transcription',
+        `Audio transcription [K${entry.slot}]`,
       );
       const out = (interaction.output_text ?? '').trim();
       if (out) return out;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err ?? '');
       if (isAuthOrConfigError(err)) {
-        keyAuthCooldownUntil.set(apiKey, Date.now() + 60 * 60 * 1000);
+        keyAuthCooldownUntil.set(entry.key, Date.now() + 60 * 60 * 1000);
+        keyLastReason.set(entry.key, '401/403 Auth Invalid');
         continue;
       }
       if (isQuotaOrRateLimitError(err)) {
-        keyQuotaCooldownUntil.set(apiKey, Date.now() + 15 * 60 * 1000);
+        const cdMs = parseRetryCooldownMs(errMsg);
+        keyModelCooldownUntil.set(keyModelId(entry.key, transcribeModel), Date.now() + cdMs);
+        continue;
+      }
+      if (isTransientOrTimeoutError(err) || isModelUnavailableError(err)) {
+        keyModelCooldownUntil.set(
+          keyModelId(entry.key, transcribeModel),
+          Date.now() + (isModelUnavailableError(err) ? 60 : 5) * 60 * 1000,
+        );
         continue;
       }
       break;
@@ -3102,9 +3278,13 @@ async function handleTelegramUpdateError(
     const nowMs = Date.now();
     if (ownerChatId && nowMs - lastQuotaAlertAt > 15 * 60 * 1000) {
       lastQuotaAlertAt = nowMs;
+      const diag = getGeminiKeyDiagnostics();
+      const slotLines = diag.geminiKeySummary
+        .map((s) => `- Key #${s.slot} (${s.varName}): ${s.note}`)
+        .join('\n');
       const alertText = isAuth
-        ? `[Admin Alert] GEMINI_API_KEY invalid ya missing hai. Render -> Environment (aur Settings > Secrets) me sahi GEMINI_API_KEY daalein.\n\nError: ${errMsg.slice(0, 220)}`
-        : `[Admin Alert] Gemini AI ki Free Tier daily limit full ho gayi hai (429 Rate Limit), isliye customers ko AI reply nahi ja raha.\n\nTurant chalu karne ke liye:\n1. Google AI Studio me Billing-enabled (Paid) ya nayi GEMINI_API_KEY banayein.\n2. Render -> Environment -> GEMINI_API_KEY aur AI Studio Settings > Secrets me update karke Deploy karein.\n\nError: ${errMsg.slice(0, 220)}`;
+        ? `[Admin Alert] Gemini API key invalid/missing.\nLoaded Keys: ${diag.geminiKeyCount}\n${slotLines || '- None detected'}\n\nError: ${errMsg.slice(0, 220)}`
+        : `[Admin Alert] Sabhi Gemini keys & models ki quota limit full ho gayi hai (429 Rate Limit).\nLoaded Keys: ${diag.geminiKeyCount} (${diag.geminiActiveKeysCount} ready)\n${slotLines || '- None detected'}\n\nTip: Alag-alag Google accounts/projects se GEMINI_API_KEY, GEMINI_API_KEY_1, GEMINI_API_KEY_2, GEMINI_API_KEY_3 check karein.\n\nError: ${errMsg.slice(0, 200)}`;
       await callTelegramApi(token, 'sendMessage', {
         chat_id: ownerChatId,
         text: alertText,
@@ -3150,6 +3330,7 @@ function enqueueChatTask(chatId: number, task: () => Promise<void>) {
 }
 
 export function getLiveBotStatus(): LiveBotStatus {
+  const keyDiag = getGeminiKeyDiagnostics();
   return {
     ...telegramStatus,
     tokenConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
@@ -3160,6 +3341,7 @@ export function getLiveBotStatus(): LiveBotStatus {
     webhookEnabled: webhookMeta.enabled,
     webhookUrl: webhookMeta.url || null,
     remotePersistenceEnabled: isRemotePersistenceEnabled(),
+    ...keyDiag,
   };
 }
 

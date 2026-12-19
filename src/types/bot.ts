@@ -196,6 +196,15 @@ export interface LiveBotStatus {
   webhookUrl?: string | null;
   lastPollAt?: string | null;
   remotePersistenceEnabled?: boolean;
+  geminiKeyCount?: number;
+  geminiActiveKeysCount?: number;
+  geminiKeyVarNames?: string[];
+  geminiKeySummary?: Array<{
+    slot: number;
+    varName: string;
+    state: 'ready' | 'cooldown' | 'auth_error';
+    note: string;
+  }>;
 }
 
 export type ActiveTab =
