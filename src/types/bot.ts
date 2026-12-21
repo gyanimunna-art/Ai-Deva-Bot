@@ -90,6 +90,7 @@ export interface BotModifierResult {
   profilePatch: Partial<BotProfile>;
   behaviorPatch: Partial<BotBehaviorRules>;
   addedWorkflowRules: string[];
+  replaceWorkflowRules?: string[];
   planChanges: BotModifierPlanChange[];
   extractedDoubts: Array<{
     category: DoubtCategory;

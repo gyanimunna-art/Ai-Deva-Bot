@@ -1096,6 +1096,158 @@ function sanitizeInactivePricesInText(text: string, plans: BotConfigPayload['pla
   return out;
 }
 
+const KNOWN_GAME_NAMES = [
+  'chicken road',
+  'chicken cross',
+  'colour prediction',
+  'color prediction',
+  'colour trading',
+  'color trading',
+  'dragon tiger',
+  'teen patti',
+  'andar bahar',
+  'big small',
+  'lucky jet',
+  'win go',
+  'jet x',
+  'penalty shoot',
+  'crash game',
+  'balloon game',
+  'aviatorx',
+  'aviator',
+  'avitor',
+  'spaceman',
+  'zeppelin',
+  'mines',
+  'ludo',
+  'wingo',
+  'plinko',
+  'roulette',
+  'baccarat',
+  'blackjack',
+  'poker',
+  'rummy',
+  'limbo',
+  'keno',
+  'hilo',
+  'hi-lo',
+  'jetx',
+  'slots',
+  'satta',
+  'matka',
+  'dream11',
+  'zupee',
+  'probo',
+  'trx',
+  'k3',
+  '5d',
+  'mpl',
+];
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasNoGameNameRuleActive(
+  trainingNotes = activeConfig.profile.trainingNotes,
+  workflowRules = behaviorRules.customWorkflowRules,
+  guardrails = activeConfig.profile.guardrails,
+): boolean {
+  const combined = `${trainingNotes || ''}\n${(workflowRules || []).join('\n')}\n${guardrails || ''}`;
+  return /kisi\s*bhi\s*(?:specific\s*)?game\s*ka\s*naam|game(?:s)?\s*(?:ka|ke)\s*naam\s*(?:mat|nahi|na\b)|never\s+(?:proactively\s+)?(?:list|mention|name)\s+(?:any\s+|specific\s+)?game|no\s+(?:specific\s+)?game\s+name|apni\s*taraf\s*se.*game.*naam|list\s*mat\s*karo/i.test(
+    combined,
+  );
+}
+
+/**
+ * Removes "pink elephant" game name examples (e.g. "(Aviator, Ludo, Mines, etc.)" or
+ * "like Aviator, Ludo or Mines") from rules/notes so fast models never blurt them out under pushback.
+ */
+function scrubGameExamplesFromRuleText(text: string): string {
+  if (!text) return text;
+  const gameAlt = KNOWN_GAME_NAMES.map(escapeRegexLiteral).join('|');
+  const gameHit = new RegExp(`(?<![a-z0-9])(?:${gameAlt})(?![a-z0-9])`, 'i');
+  let out = text;
+  // Strip parenthetical lists containing game names
+  out = out.replace(/\s*\(([^)]*)\)/g, (full, inner: string) =>
+    gameHit.test(inner) ? '' : full,
+  );
+  // Strip "like X, Y or Z" / "jaise X, Y" / "e.g. X, Y" lists without swallowing trailing rule text
+  const listClause = new RegExp(
+    `\\s*(?:like|such as|e\\.g\\.,?|jaise)\\s+(?:(?:the|game|games)\\s+)?(?:${gameAlt})(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|\\baur\\b)\\s*(?:${gameAlt}))*(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|\\baur\\b)?\\s*etc\\.?)?`,
+    'gi',
+  );
+  out = out.replace(listClause, '');
+  // Strip any remaining bare comma/or-joined game names if a negative rule mentions them
+  const bareGameList = new RegExp(
+    `(?<![a-z0-9])(?:${gameAlt})(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|\\baur\\b)\\s*(?:${gameAlt}))+(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|\\baur\\b)?\\s*etc\\.?)?(?![a-z0-9])`,
+    'gi',
+  );
+  out = out.replace(bareGameList, 'specific games');
+  return out
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .replace(/:\s*\./g, '.')
+    .trim();
+}
+
+function findMentionedGames(text: string): string[] {
+  const found: string[] = [];
+  const lower = (text || '').toLowerCase();
+  for (const game of KNOWN_GAME_NAMES) {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegexLiteral(game)}(?![a-z0-9])`, 'i');
+    if (re.test(lower)) found.push(game);
+  }
+  return found;
+}
+
+function enforceNoGameNameLeakGuard(params: {
+  reply: string;
+  userMessage: string;
+  recentHistory?: Array<{ role: 'customer' | 'bot'; text: string }>;
+  cfg: BotConfigPayload;
+}): string {
+  const { reply, userMessage, recentHistory = [], cfg } = params;
+  if (
+    !hasNoGameNameRuleActive(
+      cfg.profile.trainingNotes,
+      behaviorRules.customWorkflowRules,
+      cfg.profile.guardrails,
+    )
+  ) {
+    return reply;
+  }
+
+  const leakedInReply = findMentionedGames(reply);
+  if (leakedInReply.length === 0) return reply;
+
+  const isAskingListOrPressuring =
+    /kaun\s*[- ]?\s*kaun|kis\s*[- ]?\s*kis|kon\s*[- ]?\s*kon|which\s+game|what\s+game|list|pehle\s+bata|pahle\s+bata|batao\s+tab|naam\s+bata|sab\s+naam|saare\s+game|sare\s+game|all\s+games/i.test(
+      userMessage,
+    );
+
+  // Allow echoing ONLY a single specific game the customer themselves explicitly typed
+  const allowedCustomerGames = new Set<string>(findMentionedGames(userMessage));
+  if (!isAskingListOrPressuring) {
+    const lastCustomerTurns = recentHistory
+      .filter((h) => h.role === 'customer')
+      .slice(-2)
+      .map((h) => h.text)
+      .join(' ');
+    for (const g of findMentionedGames(lastCustomerTurns)) {
+      allowedCustomerGames.add(g);
+    }
+  }
+
+  const forbiddenHits = leakedInReply.filter((g) => !allowedCustomerGames.has(g));
+  if (forbiddenHits.length === 0) return reply;
+
+  if (isAskingListOrPressuring) {
+    return 'Bhai hamare paas sabhi games ka predictor available hai, naam ki list nahi dete. Aapko kis game ka chahiye seedha batao — lena ho to bolo.';
+  }
+  return 'Bhai hamare paas sabhi games ka predictor available hai. Aapko kis game ka chahiye, seedha uska naam batao.';
+}
+
 export function applyTrainerModificationsOnServer(mod: BotModifierResult): {
   config: BotConfigPayload;
   rules: BotBehaviorRules;
@@ -1204,6 +1356,32 @@ export function applyTrainerModificationsOnServer(mod: BotModifierResult): {
     }));
   }
 
+  const hasReplaceWorkflow =
+    Array.isArray(mod.replaceWorkflowRules) && mod.replaceWorkflowRules.length > 0;
+  const candidateWorkflowRules = hasReplaceWorkflow
+    ? (mod.replaceWorkflowRules || []).map((r) => r.trim()).filter(Boolean)
+    : [
+        ...behaviorRules.customWorkflowRules,
+        ...(mod.addedWorkflowRules || []).map((r) => r.trim()).filter(Boolean),
+      ];
+
+  const enforceNoGameScrub = hasNoGameNameRuleActive(
+    baseNotes,
+    candidateWorkflowRules,
+    nextProfile.guardrails,
+  );
+  if (enforceNoGameScrub) {
+    nextProfile = {
+      ...nextProfile,
+      trainingNotes: scrubGameExamplesFromRuleText(nextProfile.trainingNotes),
+    };
+    nextDoubts = nextDoubts.map((d) => ({
+      ...d,
+      question: scrubGameExamplesFromRuleText(d.question),
+      answer: scrubGameExamplesFromRuleText(d.answer),
+    }));
+  }
+
   const nextConfig: BotConfigPayload = {
     profile: nextProfile,
     plans: nextPlans,
@@ -1213,18 +1391,20 @@ export function applyTrainerModificationsOnServer(mod: BotModifierResult): {
 
   let savedRules = behaviorRules;
   const hasBehaviorPatch = Object.keys(mod.behaviorPatch || {}).length > 0;
-  const hasNewWorkflowRules = (mod.addedWorkflowRules || []).length > 0;
-  if (hasBehaviorPatch || hasNewWorkflowRules) {
-    const mergedRules = Array.from(
-      new Set([
-        ...behaviorRules.customWorkflowRules,
-        ...(mod.addedWorkflowRules || []).map((r) => r.trim()).filter(Boolean),
-      ]),
-    ).slice(-25);
+  const hasNewWorkflowRules = (mod.addedWorkflowRules || []).length > 0 || hasReplaceWorkflow;
+  if (hasBehaviorPatch || hasNewWorkflowRules || enforceNoGameScrub) {
+    const cleanedRules = candidateWorkflowRules
+      .map((r) => (enforceNoGameScrub ? scrubGameExamplesFromRuleText(r) : r))
+      .filter((r) => {
+        if (!enforceNoGameScrub) return Boolean(r);
+        // Drop old conflicting rule that asks to confirm specific game examples
+        return !/strictly acknowledge and confirm the exact game requested.*without bringing up/i.test(r);
+      });
+    const mergedRules = Array.from(new Set(cleanedRules)).slice(-25);
 
     savedRules = setBotBehaviorRules({
       ...(mod.behaviorPatch || {}),
-      ...(hasNewWorkflowRules ? { customWorkflowRules: mergedRules } : {}),
+      customWorkflowRules: mergedRules,
     });
   }
 
@@ -1298,6 +1478,8 @@ CURRENT LIVE BOT CONFIGURATION:
 - UPI ID: ${activeConfig.profile.upiId}
 - Current Training Notes:
 ${activeConfig.profile.trainingNotes || '(none)'}
+- Current Custom Workflow Rules (OBEY/CLEAN/REPLACE IF CONFLICTING):
+${behaviorRules.customWorkflowRules.length > 0 ? behaviorRules.customWorkflowRules.map((r, i) => `  ${i + 1}. ${r}`).join('\n') : '  (none)'}
 - Current Plans in Database:
 ${currentPlansSummary || '(none)'}
 - Current Active Doubts/Q&A:
@@ -1315,6 +1497,10 @@ ${currentDoubtsSummary || '(none)'}
 OWNER'S MESSAGE / VOICE INSTRUCTION:
 "${cleanCommand || '(Analyze the uploaded screenshot/video and update the bot accordingly)'}"
 
+CRITICAL RULES FOR RULE-TRAINING & ANTI-LEAK (VERY IMPORTANT):
+- NEVER write forbidden example words or specific game names inside "learnedStyle", "replaceTrainingNotes", "addedWorkflowRules", "replaceWorkflowRules", or "extractedDoubts" when the owner asks NOT to mention/list them! Describe the rule abstractly (e.g., "Never list or mention any specific game name unless the customer named it first").
+- Whenever the owner corrects a mistake or changes behavior, CHECK "Current Custom Workflow Rules" and "Current Training Notes". If ANY older rule conflicts or duplicates, ALWAYS return "replaceWorkflowRules" (complete cleaned list without conflicting/duplicate rules) and/or "replaceTrainingNotes" so the bot never gets confused by contradicting rules!
+
 CRITICAL RULES FOR PLAN & PRICE UPDATES:
 - If the owner says to ONLY show their own plans (or remove/hide old plans like ₹299, ₹599, ₹1499, ₹3999, or keep only ₹499 and ₹899), you MUST:
   1) Use "planChanges" with action="delete" or action="deactivate" for every unwanted plan title currently in Current Plans in Database!
@@ -1324,13 +1510,14 @@ CRITICAL RULES FOR PLAN & PRICE UPDATES:
 Return ONLY valid JSON:
 1. summary: Warm, clear Hinglish reply (2-4 lines) telling the owner EXACTLY what you saw and what you fixed/updated in the live bot right now.
 2. learnedStyle: Concise new speaking-style rule to append to trainingNotes (empty string if replaceTrainingNotes used or none needed).
-3. replaceTrainingNotes: ONLY set if you need to rewrite/clean existing trainingNotes (for example removing outdated ₹299 mentions or conflicting rules); otherwise empty string.
+3. replaceTrainingNotes: Rewrite/clean existing trainingNotes whenever removing outdated prices, duplicates, or conflicting rules; otherwise empty string.
 4. cleanStalePricesFromDoubts: Boolean — set true if plan prices changed or old plans were removed/deactivated.
 5. profilePatch: ONLY include changed keys.
 6. behaviorPatch: ONLY include changed functional switches/guides.
-7. addedWorkflowRules: Array of concise runtime workflow rules to add.
-8. planChanges: Array of plan edits (action: 'add' | 'update' | 'delete' | 'deactivate').
-9. extractedDoubts: Any customer Q&A pairs extracted from screenshot/video/command.`;
+7. addedWorkflowRules: Array of concise new runtime workflow rules to add (leave empty if using replaceWorkflowRules).
+8. replaceWorkflowRules: Complete cleaned array of workflow rules ONLY when replacing/removing conflicting/duplicate old rules; otherwise omit or empty array.
+9. planChanges: Array of plan edits (action: 'add' | 'update' | 'delete' | 'deactivate').
+10. extractedDoubts: Any customer Q&A pairs extracted from screenshot/video/command.`;
 
   const inputParts: Array<
     | { type: 'text'; text: string }
@@ -1399,6 +1586,10 @@ Return ONLY valid JSON:
               type: 'array',
               items: { type: 'string' },
             },
+            replaceWorkflowRules: {
+              type: 'array',
+              items: { type: 'string' },
+            },
             planChanges: {
               type: 'array',
               items: {
@@ -1446,6 +1637,7 @@ Return ONLY valid JSON:
     profilePatch?: Partial<BotProfile>;
     behaviorPatch?: Partial<BotBehaviorRules>;
     addedWorkflowRules?: string[];
+    replaceWorkflowRules?: string[];
     planChanges?: BotModifierPlanChange[];
     extractedDoubts?: Array<{ category?: string; question?: string; answer?: string }>;
   };
@@ -1506,6 +1698,12 @@ Return ONLY valid JSON:
     .map((r) => String(r).trim().slice(0, 300))
     .filter(Boolean)
     .slice(0, 6);
+  const replaceWorkflowRules = Array.isArray(parsed.replaceWorkflowRules)
+    ? parsed.replaceWorkflowRules
+        .map((r) => String(r).trim().slice(0, 300))
+        .filter(Boolean)
+        .slice(0, 25)
+    : [];
 
   const planChanges: BotModifierPlanChange[] = (parsed.planChanges ?? [])
     .filter((p) => p && (typeof p.title === 'string' || typeof p.priceInr === 'number'))
@@ -1554,7 +1752,9 @@ Return ONLY valid JSON:
   if (Object.keys(behaviorPatch).length > 0) {
     changesSummary.push(`Live bot functions updated (${Object.keys(behaviorPatch).join(', ')})`);
   }
-  if (addedWorkflowRules.length > 0) {
+  if (replaceWorkflowRules.length > 0) {
+    changesSummary.push(`Workflow rules cleaned (${replaceWorkflowRules.length} active rule(s))`);
+  } else if (addedWorkflowRules.length > 0) {
     changesSummary.push(`${addedWorkflowRules.length} new workflow rule(s) added`);
   }
   if (planChanges.length > 0) {
@@ -1584,7 +1784,12 @@ Return ONLY valid JSON:
         ? '[Screenshot Uploaded for AI Bot Training]'
         : '[Video Uploaded for AI Bot Training]'),
     learnedStyle: learnedStyle || summary.slice(0, 300),
-    extractedCount: extractedDoubts.length + addedWorkflowRules.length + planChanges.length,
+    extractedCount:
+      extractedDoubts.length +
+      (replaceWorkflowRules.length > 0
+        ? replaceWorkflowRules.length
+        : addedWorkflowRules.length) +
+      planChanges.length,
   };
   addTrainingLog(log);
 
@@ -1601,6 +1806,7 @@ Return ONLY valid JSON:
     profilePatch,
     behaviorPatch,
     addedWorkflowRules,
+    ...(replaceWorkflowRules.length > 0 ? { replaceWorkflowRules } : {}),
     planChanges,
     extractedDoubts,
     changesSummary,
@@ -2092,15 +2298,25 @@ function buildHumanSalesSystemInstruction(
     )
     .join('\n');
 
+  const noGameNamesActive = hasNoGameNameRuleActive(
+    config.profile.trainingNotes,
+    behaviorRules.customWorkflowRules,
+    config.profile.guardrails,
+  );
   const safeDiscountPolicy = sanitizeInactivePricesInText(config.profile.discountPolicy, config.plans);
-  const safeTrainingNotes = sanitizeInactivePricesInText(config.profile.trainingNotes, config.plans);
+  const rawTrainingNotes = sanitizeInactivePricesInText(config.profile.trainingNotes, config.plans);
+  const safeTrainingNotes = noGameNamesActive
+    ? scrubGameExamplesFromRuleText(rawTrainingNotes)
+    : rawTrainingNotes;
 
   const activeDoubts = config.doubts
     .filter((d) => d.active)
-    .map(
-      (d) =>
-        `Customer Sawal: ${d.question}\nOwner ka Exact Jawab: ${sanitizeInactivePricesInText(d.answer, config.plans)}`,
-    )
+    .map((d) => {
+      const q = noGameNamesActive ? scrubGameExamplesFromRuleText(d.question) : d.question;
+      const rawA = sanitizeInactivePricesInText(d.answer, config.plans);
+      const a = noGameNamesActive ? scrubGameExamplesFromRuleText(rawA) : rawA;
+      return `Customer Sawal: ${q}\nOwner ka Exact Jawab: ${a}`;
+    })
     .join('\n\n');
 
   const languageRule =
@@ -2110,9 +2326,25 @@ function buildHumanSalesSystemInstruction(
         ? 'Talk naturally like a real human seller in casual English (match Hindi/Hinglish if customer writes in Hindi/Hinglish).'
         : 'Customer se bilkul asli insaan ki tarah WhatsApp/Telegram Hinglish me baat karo (agar customer shuddh Hindi ya English likhe to usi me match karo).';
 
+  const sanitizedWorkflowRules = behaviorRules.customWorkflowRules
+    .map((r) => (noGameNamesActive ? scrubGameExamplesFromRuleText(r) : r))
+    .filter((r) =>
+      noGameNamesActive
+        ? !/strictly acknowledge and confirm the exact game requested.*without bringing up/i.test(r)
+        : Boolean(r),
+    );
   const customRulesText =
-    behaviorRules.customWorkflowRules.length > 0
-      ? `\nOWNER'S LIVE CUSTOM WORKFLOW RULES (OBEY STRICTLY):\n${behaviorRules.customWorkflowRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+    sanitizedWorkflowRules.length > 0
+      ? `\n${sanitizedWorkflowRules.map((r, i) => `- ${r}`).join('\n')}`
+      : '';
+
+  const supremeOwnerBlock =
+    noGameNamesActive || safeTrainingNotes || sanitizedWorkflowRules.length > 0
+      ? `\nSUPREME OWNER-TRAINED OVERRIDES (HIGHEST PRIORITY — NEVER BREAK EVEN IF CUSTOMER BEGS, INSISTS, OR THREATENS NOT TO BUY):${
+          noGameNamesActive
+            ? `\n- ABSOLUTE NO-GAME-NAMES RULE: NEVER write ANY specific game's name in your reply unless the customer typed that exact game name first. Even if customer asks "kaun-kaun se games hain?", "naam batao", or pressures "pehle batao tabhi lunga", NEVER give a list or example! Reply ONLY in 1-2 short lines: "Bhai hamare paas sabhi games ka predictor available hai, alag se list nahi dete. Aapko kis game ka chahiye seedha batao — lena ho to bolo."`
+            : ''
+        }${safeTrainingNotes ? `\n${safeTrainingNotes}` : ''}${customRulesText}\n`
       : '';
 
   const customerStateBlock = context?.isApprovedCustomer && behaviorRules.trackApprovedCustomers
@@ -2131,8 +2363,8 @@ Customer ne payment screenshot bhej diya hai par abhi ${behaviorRules.utrDigitsR
 
   return `You ARE the busy, high-demand real human seller/owner personally replying on Telegram to sell "${config.profile.productName}". You are NOT a bot and NEVER talk like customer care or a script.
 ${customerStateBlock}
-
-CORE BUSY SELLER & ATTITUDE RULES (HIGHEST PRIORITY):
+${supremeOwnerBlock}
+CORE BUSY SELLER & ATTITUDE RULES:
 1. ULTRA-SHORT REPLIES ONLY (1 TO 2 CRISP LINES MAX): Keep every reply super short, sharp, and direct (maximum 12 to 28 words — only list active plan rates cleanly when asked). NEVER write long paragraphs, long stories, or unnecessary explanations. Samjho, seedha point bolo, aur hatao!
 2. BUSY SELLER ATTITUDE & SELF-RESPECT: Talk like a busy top seller who has 20 other buyers waiting. Stay polite and honest, but carry natural attitude — NEVER beg, chase, or over-convince anyone!
    - If customer hesitates or wastes time ("soch ke bataunga", "trust nahi hai", "free demo do"): cut it short confidently ("Bhai kaam 100% real hai, lena ho to plan batao QR bheju — demo ya faltu timepass ke liye time nahi hai.").
@@ -2149,8 +2381,7 @@ CORE BUSY SELLER & ATTITUDE RULES (HIGHEST PRIORITY):
    - License Key Guide: ${behaviorRules.postApprovalLicenseKeyGuide}
 8. ${languageRule}
 9. Owner speaking style: ${config.profile.ownerPersona}
-${safeTrainingNotes ? `10. DAILY VOICE, SCREENSHOT & VIDEO LEARNED RULES (FOLLOW STRICTLY):\n${safeTrainingNotes}` : ''}${customRulesText}
-11. SALES & SCANNER FLOW:
+10. SALES & SCANNER FLOW:
    - Check VERIFIED SAVED Q&A below first and reply concisely in that exact meaning (using ONLY active plan prices).
    - When asked price/rates, share ONLY the active plan list cleanly and ask kaunsa plan chahiye.
    - Set "sendScanner": true ONLY when customer explicitly asks for QR/scanner/UPI/payment ("qr do", "scanner bhejo", "upi do", "pay karna hai") OR confirms buying a specific plan right now (and is NOT approved/pending). Whenever "sendScanner" is true, ALWAYS fill "selectedPlan" with the exact active plan title. Otherwise "sendScanner": false!
@@ -2373,8 +2604,14 @@ export async function generateHumanBotReply(params: {
           };
         }
 
-        const reply = (parsed.reply ?? '').trim();
-        if (reply) {
+        const rawReply = (parsed.reply ?? '').trim();
+        if (rawReply) {
+          const reply = enforceNoGameNameLeakGuard({
+            reply: rawReply,
+            userMessage: trimmed,
+            recentHistory: params.history,
+            cfg,
+          });
           const pickedPlan = (parsed.selectedPlan ?? '').trim().slice(0, 80);
           const allowScanner = shouldAllowScannerSend(
             trimmed,
@@ -2398,7 +2635,12 @@ export async function generateHumanBotReply(params: {
       } catch {
         const allowScanner = shouldAllowScannerSend(trimmed, '', false, isApproved);
         return {
-          reply: rawText,
+          reply: enforceNoGameNameLeakGuard({
+            reply: rawText,
+            userMessage: trimmed,
+            recentHistory: params.history,
+            cfg,
+          }),
           sendScanner: allowScanner,
           selectedPlan: '',
           detectedIntent: isApproved ? 'approved' : allowScanner ? 'ready_to_buy' : 'doubt_resolved',
@@ -2428,7 +2670,12 @@ export async function generateHumanBotReply(params: {
   }
   const allowScanner = shouldAllowScannerSend(trimmed, '', false, isApproved);
   return {
-    reply: plainText,
+    reply: enforceNoGameNameLeakGuard({
+      reply: plainText,
+      userMessage: trimmed,
+      recentHistory: params.history,
+      cfg,
+    }),
     sendScanner: allowScanner,
     selectedPlan: '',
     detectedIntent: isApproved ? 'approved' : allowScanner ? 'ready_to_buy' : 'doubt_resolved',
