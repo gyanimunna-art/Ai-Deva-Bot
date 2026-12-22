@@ -1586,8 +1586,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       }
       box.innerHTML = items.map(l => {
         const chTxt = l.channel === 'telegram' ? '<span class="status-txt st-tg">Telegram</span>' : '<span class="status-txt" style="color:var(--muted);">Test</span>';
-        const stCls = l.isBlocked ? 'st-rejected' : l.status === 'approved' ? 'st-approved' : l.status === 'payment_pending' || l.status === 'ready_to_buy' ? 'st-pending' : '';
-        const stLbl = l.isBlocked ? 'Blocked' : l.status;
+        const isTempLocked = Boolean(l.blockedUntil && Date.parse(l.blockedUntil) > Date.now());
+        const stCls = (l.isBlocked || isTempLocked) ? 'st-rejected' : l.status === 'approved' ? 'st-approved' : l.status === 'payment_pending' || l.status === 'ready_to_buy' ? 'st-pending' : '';
+        const stLbl = l.isBlocked ? 'Blocked' : isTempLocked ? (l.blockReason === 'payment_rejected_twice' ? '10h Lock (2 Rej)' : 'Temp Limit') : l.status;
         return '<div class="card card-click" onclick="openLeadDetail(' + esc(JSON.stringify(l.id)) + ')">' +
           '<div class="row-between">' +
             '<div><strong style="font-size:14.5px;font-weight:700;color:var(--ink);">' + esc(l.customerName) + '</strong> <span class="mono" style="font-size:12px;font-weight:500;color:var(--muted);">' + esc(l.customerHandle) + '</span></div>' +
@@ -1595,7 +1596,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           '</div>' +
           '<div style="font-size:13px;color:var(--ink-2);margin-top:6px;">' + esc(l.lastMessage) + '</div>' +
           '<div class="row-between" style="margin-top:8px;font-size:11px;color:var(--muted);">' +
-            '<span>Plan: <strong style="color:var(--ink);">' + esc(l.interestedPlan || 'General Chat') + '</strong></span>' +
+            '<span>Plan: <strong style="color:var(--ink);">' + esc(l.interestedPlan || 'General Chat') + '</strong>' + ((l.paymentRejections || 0) > 0 ? ' &middot; <strong style="color:var(--red-text);">Rej: ' + esc(String(l.paymentRejections)) + '/2</strong>' : '') + '</span>' +
             '<span class="mono">' + esc(String(l.messageCount || 1)) + ' msgs &middot; ' + esc(fmtTime(l.updatedAt)) + '</span>' +
           '</div>' +
         '</div>';
@@ -1617,6 +1618,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const card = document.getElementById('leadDetailCard');
       if (!lead) { card.classList.add('hidden'); return; }
       card.classList.remove('hidden');
+      const isTempLocked = Boolean(lead.blockedUntil && Date.parse(lead.blockedUntil) > Date.now());
+      const anyBlocked = Boolean(lead.isBlocked || isTempLocked);
       const turns = Array.isArray(lead.transcript) ? lead.transcript : [];
       const quickTemplates = [
         'Bhai scanner par payment karke screenshot aur 12-digit UTR bhej do, turant app de dunga.',
@@ -1627,8 +1630,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       card.innerHTML =
         '<div class="row-between">' +
           '<div><h3 class="card-title">' + esc(lead.customerName) + '</h3>' +
-          '<div class="meta-line">' + esc(lead.customerHandle) + '<span>&middot;</span><span>' + esc(lead.interestedPlan || 'General') + '</span></div></div>' +
-          '<button type="button" class="btn btn-sm ' + (lead.isBlocked ? 'btn-green' : 'btn-red') + '" onclick="toggleBlockLead(' + esc(JSON.stringify(lead.id)) + ', ' + (!lead.isBlocked) + ')">' + (lead.isBlocked ? 'Unblock User' : 'Block User') + '</button>' +
+          '<div class="meta-line">' + esc(lead.customerHandle) + '<span>&middot;</span><span>' + esc(lead.interestedPlan || 'General') + '</span>' + (isTempLocked ? '<span>&middot;</span><span style="color:var(--red-text);font-weight:700;">' + esc(lead.blockReason === 'payment_rejected_twice' ? '10h Cooldown Active' : 'Temp Limit Active') + '</span>' : '') + '</div></div>' +
+          '<button type="button" class="btn btn-sm ' + (anyBlocked ? 'btn-green' : 'btn-red') + '" onclick="toggleBlockLead(' + esc(JSON.stringify(lead.id)) + ', ' + (!anyBlocked) + ')">' + (anyBlocked ? 'Unblock User' : 'Block User') + '</button>' +
         '</div>' +
         '<div class="chat-box">' +
           (turns.length

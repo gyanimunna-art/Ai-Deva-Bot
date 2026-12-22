@@ -135,6 +135,8 @@ export interface PaymentApprovalRequest {
   aiDetectedAmount?: string;
   aiPaymentDateTime?: string;
   aiPaymentApp?: string;
+  aiPaymentVerified?: boolean;
+  aiVerificationNote?: string;
   customerNote: string;
   status: PaymentRequestStatus;
   createdAt: string;
@@ -158,6 +160,9 @@ export interface CustomerLead {
   spamWarnings?: number;
   isBlocked?: boolean;
   blockedUntil?: string | null;
+  blockReason?: 'timepass' | 'payment_rejected_twice' | 'owner' | null;
+  paymentRejections?: number;
+  rejectionResetAt?: string | null;
   transcript: ChatTurn[];
 }
 

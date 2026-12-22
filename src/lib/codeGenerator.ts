@@ -190,37 +190,44 @@ class KeepAliveHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/pay/upi":
             qs = urllib.parse.parse_qs(parsed.query)
-            pa = (qs.get("pa", [BOT_CONFIG.get("upi_id", "")])[0] or "").strip()[:120]
-            pn = (qs.get("pn", [BOT_CONFIG.get("product_name", "Predictor")])[0] or "Predictor").strip()[:60]
-            tn = (qs.get("tn", [pn])[0] or pn).strip()[:80]
+            pa = (qs.get("pa", [BOT_CONFIG.get("upi_id", "")])[0] or "").strip().replace(" ", "")[:120]
+            plan_label = (qs.get("plan", [qs.get("tn", [BOT_CONFIG.get("product_name", "Plan Payment")])[0]])[0] or "Plan Payment").strip()[:60]
             am_raw = (qs.get("am", [""])[0] or "").strip()
             am_val = ""
+            am_disp = ""
             if am_raw:
                 try:
                     n = float(am_raw)
                     if n > 0:
-                        am_val = str(int(n)) if n.is_integer() else f"{n:.2f}"
+                        am_val = f"{n:.2f}"
+                        am_disp = str(int(n)) if n.is_integer() else f"{n:.2f}"
                 except ValueError:
                     am_val = ""
-            upi_params = {"pa": pa, "pn": pn, "cu": "INR", "tn": tn}
+            upi_parts = [f"pa={pa}"]
             if am_val:
-                upi_params["am"] = am_val
-            upi_query = urllib.parse.urlencode(upi_params)
+                upi_parts.append(f"am={am_val}")
+            upi_parts.append("cu=INR")
+            upi_query = "&".join(upi_parts)
             upi_uri = f"upi://pay?{upi_query}"
             intent_uri = f"intent://pay?{upi_query}#Intent;scheme=upi;end"
-            amt_label = f"₹{html.escape(am_val)}" if am_val else "UPI Payment"
+            phonepe_uri = f"phonepe://pay?{upi_query}"
+            paytm_uri = f"paytmmp://pay?{upi_query}"
+            gpay_uri = f"tez://upi/pay?{upi_query}"
+            amt_label = f"₹{html.escape(am_disp)}" if am_disp else "UPI Payment"
             page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pay {amt_label} — {html.escape(pn)}</title>
+<title>Pay {amt_label} via UPI</title>
 <style>body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}}
 .card{{max-width:400px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;text-align:center;box-shadow:0 10px 25px rgba(15,23,42,.06)}}
-.amt{{font-size:30px;font-weight:800;margin:8px 0;color:#16a34a}}.btn{{display:block;width:100%;padding:14px;border-radius:12px;text-decoration:none;font-weight:700;font-size:15px;margin-top:12px}}
+.amt{{font-size:30px;font-weight:800;margin:8px 0;color:#16a34a}}.btn{{display:block;width:100%;padding:14px;border-radius:12px;text-decoration:none;font-weight:700;font-size:15px;margin-top:10px;box-sizing:border-box}}
+.grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}}.app{{display:block;padding:10px 6px;border-radius:10px;background:#f8fafc;border:1px solid #cbd5e1;color:#0f172a;text-decoration:none;font-weight:600;font-size:12.5px}}
 .primary{{background:#16a34a;color:#fff}}.sec{{background:#f1f5f9;color:#0f172a;border:1px solid #cbd5e1;font-size:13px}}</style></head>
-<body><div class="card"><div style="font-size:12px;color:#64748b">Instant UPI Checkout</div><div class="amt">{amt_label}</div>
-<div style="font-size:13px;color:#475569;margin-bottom:14px">{html.escape(tn)}<br>UPI: <b>{html.escape(pa)}</b></div>
+<body><div class="card"><div style="font-size:12px;color:#64748b">{html.escape(plan_label)}</div><div class="amt">{amt_label}</div>
+<div style="font-size:13px;color:#475569;margin-bottom:14px">UPI: <b>{html.escape(pa)}</b></div>
 <a class="btn primary" href="{html.escape(upi_uri, quote=True)}">Open UPI App &amp; Pay {amt_label}</a>
-<a class="btn sec" href="{html.escape(intent_uri, quote=True)}">Choose PhonePe / GPay / Paytm / Navi</a>
+<div class="grid"><a class="app" href="{html.escape(phonepe_uri, quote=True)}">PhonePe</a><a class="app" href="{html.escape(paytm_uri, quote=True)}">Paytm</a><a class="app" href="{html.escape(gpay_uri, quote=True)}">GPay</a></div>
+<a class="btn sec" href="{html.escape(intent_uri, quote=True)}">Choose Any Other UPI App</a>
 <p style="font-size:12px;color:#64748b;margin-top:14px">Payment complete karke screenshot wapas Telegram bot me bhej dein.</p>
-<script>setTimeout(function(){{window.location.href={json.dumps(upi_uri)};}},180);</script></div></body></html>"""
+</div></body></html>"""
             body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -706,17 +713,13 @@ function resolvePlanForPayment(chatId, pickedPlan, userText, replyText) {
 }
 
 function buildPayNowInfo(planTitle, amountInr) {
-  const upiId = (BOT_CONFIG.profile.upiId || '').trim();
+  const upiId = (BOT_CONFIG.profile.upiId || '').replace(/\\s+/g, '').trim();
   const baseUrl = getPublicBaseUrl();
   if (!upiId || !upiId.includes('@') || !baseUrl) return null;
   const cleanAmt = amountInr > 0 ? Math.round(amountInr) : 0;
-  const note = planTitle ? \`\${BOT_CONFIG.profile.productName} - \${planTitle}\` : BOT_CONFIG.profile.productName;
-  const params = new URLSearchParams({
-    pa: upiId,
-    pn: BOT_CONFIG.profile.productName.slice(0, 40),
-    tn: note.slice(0, 80),
-  });
-  if (cleanAmt > 0) params.set('am', String(cleanAmt));
+  const params = new URLSearchParams({ pa: upiId });
+  if (cleanAmt > 0) params.set('am', cleanAmt.toFixed(2));
+  if (planTitle) params.set('plan', planTitle.slice(0, 60));
   return {
     label: cleanAmt > 0 ? \`Pay Now (\${formatInr(cleanAmt)})\` : 'Pay Now via UPI',
     url: \`\${baseUrl}/pay/upi?\${params.toString()}\`,
@@ -731,29 +734,36 @@ http.createServer((req, res) => {
     return;
   }
   if (urlObj.pathname === '/pay/upi') {
-    const pa = (urlObj.searchParams.get('pa') || BOT_CONFIG.profile.upiId || '').trim().slice(0, 120);
-    const pn = (urlObj.searchParams.get('pn') || BOT_CONFIG.profile.productName).trim().slice(0, 60);
-    const tn = (urlObj.searchParams.get('tn') || pn).trim().slice(0, 80);
+    const pa = (urlObj.searchParams.get('pa') || BOT_CONFIG.profile.upiId || '').replace(/\\s+/g, '').trim().slice(0, 120);
+    const planLabel = (urlObj.searchParams.get('plan') || urlObj.searchParams.get('tn') || BOT_CONFIG.profile.productName || 'Plan Payment').trim().slice(0, 60);
     const rawAm = Number(urlObj.searchParams.get('am') || 0);
-    const am = Number.isFinite(rawAm) && rawAm > 0 ? (Number.isInteger(rawAm) ? String(rawAm) : rawAm.toFixed(2)) : '';
-    const q = new URLSearchParams({ pa, pn, cu: 'INR', tn });
-    if (am) q.set('am', am);
-    const upiUri = \`upi://pay?\${q.toString()}\`;
-    const intentUri = \`intent://pay?\${q.toString()}#Intent;scheme=upi;end\`;
-    const amtLabel = am ? \`₹\${escapeHtml(am)}\` : 'UPI Payment';
+    const amFixed = Number.isFinite(rawAm) && rawAm > 0 ? rawAm.toFixed(2) : '';
+    const amDisp = Number.isFinite(rawAm) && rawAm > 0 ? (Number.isInteger(rawAm) ? String(rawAm) : rawAm.toFixed(2)) : '';
+    const upiParts = [\`pa=\${pa}\`];
+    if (amFixed) upiParts.push(\`am=\${amFixed}\`);
+    upiParts.push('cu=INR');
+    const cleanQ = upiParts.join('&');
+    const upiUri = \`upi://pay?\${cleanQ}\`;
+    const intentUri = \`intent://pay?\${cleanQ}#Intent;scheme=upi;end\`;
+    const phonePeUri = \`phonepe://pay?\${cleanQ}\`;
+    const paytmUri = \`paytmmp://pay?\${cleanQ}\`;
+    const gpayUri = \`tez://upi/pay?\${cleanQ}\`;
+    const amtLabel = amDisp ? \`₹\${escapeHtml(amDisp)}\` : 'UPI Payment';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(\`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pay \${amtLabel} — \${escapeHtml(pn)}</title>
+<title>Pay \${amtLabel} via UPI</title>
 <style>body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
 .card{max-width:400px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;text-align:center;box-shadow:0 10px 25px rgba(15,23,42,.06)}
-.amt{font-size:30px;font-weight:800;margin:8px 0;color:#16a34a}.btn{display:block;width:100%;padding:14px;border-radius:12px;text-decoration:none;font-weight:700;font-size:15px;margin-top:12px}
+.amt{font-size:30px;font-weight:800;margin:8px 0;color:#16a34a}.btn{display:block;width:100%;padding:14px;border-radius:12px;text-decoration:none;font-weight:700;font-size:15px;margin-top:10px;box-sizing:border-box}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}.app{display:block;padding:10px 6px;border-radius:10px;background:#f8fafc;border:1px solid #cbd5e1;color:#0f172a;text-decoration:none;font-weight:600;font-size:12.5px}
 .primary{background:#16a34a;color:#fff}.sec{background:#f1f5f9;color:#0f172a;border:1px solid #cbd5e1;font-size:13px}</style></head>
-<body><div class="card"><div style="font-size:12px;color:#64748b">Instant UPI Checkout</div><div class="amt">\${amtLabel}</div>
-<div style="font-size:13px;color:#475569;margin-bottom:14px">\${escapeHtml(tn)}<br>UPI: <b>\${escapeHtml(pa)}</b></div>
+<body><div class="card"><div style="font-size:12px;color:#64748b">\${escapeHtml(planLabel)}</div><div class="amt">\${amtLabel}</div>
+<div style="font-size:13px;color:#475569;margin-bottom:14px">UPI: <b>\${escapeHtml(pa)}</b></div>
 <a class="btn primary" href="\${escapeHtml(upiUri)}">Open UPI App &amp; Pay \${amtLabel}</a>
-<a class="btn sec" href="\${escapeHtml(intentUri)}">Choose PhonePe / GPay / Paytm / Navi</a>
+<div class="grid"><a class="app" href="\${escapeHtml(phonePeUri)}">PhonePe</a><a class="app" href="\${escapeHtml(paytmUri)}">Paytm</a><a class="app" href="\${escapeHtml(gpayUri)}">GPay</a></div>
+<a class="btn sec" href="\${escapeHtml(intentUri)}">Choose Any Other UPI App</a>
 <p style="font-size:12px;color:#64748b;margin-top:14px">Payment complete karke screenshot wapas Telegram bot me bhej dein.</p>
-<script>setTimeout(function(){window.location.href=\${JSON.stringify(upiUri)};},180);</script></div></body></html>\`);
+</div></body></html>\`);
     return;
   }
   res.writeHead(404);

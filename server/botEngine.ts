@@ -559,23 +559,90 @@ export function hasAwaitingUtrDraft(leadId: string): boolean {
   return Boolean(awaitingUtrByLead[leadId]);
 }
 
+export const MAX_PAYMENT_REJECTIONS_BEFORE_LOCK = 2;
+export const PAYMENT_REJECTION_LOCK_HOURS = 10;
+const PAYMENT_REJECTION_LOCK_MS = PAYMENT_REJECTION_LOCK_HOURS * 60 * 60 * 1000;
+
+export function formatRemainingCooldown(untilIso: string | null): string {
+  if (!untilIso) return '';
+  const diffMs = Date.parse(untilIso) - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '';
+  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60000));
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours > 0 && mins > 0) return `${hours} ghante ${mins} minute`;
+  if (hours > 0) return `${hours} ghanta`;
+  return `${mins} minute`;
+}
+
 export function isLeadCurrentlyBlocked(leadId: string): {
   blocked: boolean;
   permanent: boolean;
   until: string | null;
+  reason: 'timepass' | 'payment_rejected_twice' | 'owner' | null;
 } {
   const lead = getLeadById(leadId);
-  if (!lead) return { blocked: false, permanent: false, until: null };
-  if (lead.isBlocked) return { blocked: true, permanent: true, until: null };
+  if (!lead) return { blocked: false, permanent: false, until: null, reason: null };
+  if (lead.isBlocked) return { blocked: true, permanent: true, until: null, reason: 'owner' };
   if (lead.blockedUntil) {
     const ts = Date.parse(lead.blockedUntil);
     if (!Number.isNaN(ts) && ts > Date.now()) {
-      return { blocked: true, permanent: false, until: lead.blockedUntil };
+      return {
+        blocked: true,
+        permanent: false,
+        until: lead.blockedUntil,
+        reason: lead.blockReason ?? 'timepass',
+      };
     }
+    const wasRejectionLock = lead.blockReason === 'payment_rejected_twice';
     lead.blockedUntil = null;
+    lead.blockReason = null;
+    if (wasRejectionLock) {
+      lead.paymentRejections = 0;
+      lead.rejectionResetAt = new Date().toISOString();
+    }
     persistJson(LEADS_FILE, activeLeads);
   }
-  return { blocked: false, permanent: false, until: null };
+  return { blocked: false, permanent: false, until: null, reason: null };
+}
+
+function formatOwnerContactHandle(cfg: BotConfigPayload = activeConfig): string {
+  const raw = (cfg.profile.ownerTelegramHandle || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('@') || raw.startsWith('http://') || raw.startsWith('https://') || /^\d+$/.test(raw)) {
+    return raw;
+  }
+  return `@${raw}`;
+}
+
+export function buildBlockedReplyMessage(blockState: {
+  permanent: boolean;
+  until: string | null;
+  reason: 'timepass' | 'payment_rejected_twice' | 'owner' | null;
+}): string {
+  const ownerHandle = formatOwnerContactHandle();
+  const ownerLine = ownerHandle
+    ? ` Adhik jaankari ke liye mere owner se contact karein: ${ownerHandle}`
+    : ' Adhik jaankari ke liye mere owner se contact karein.';
+  if (blockState.permanent) {
+    return `Bhai aapka chat account owner ke dwara limit/block kiya gaya hai.${ownerLine}`;
+  }
+  if (blockState.reason === 'payment_rejected_twice') {
+    const remText = formatRemainingCooldown(blockState.until);
+    return `Bhai aapka limit full ho gaya hai — aap already ${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK} baar reject ho chuke ho. Ab aap ${PAYMENT_REJECTION_LOCK_HOURS} ghante baad hi${remText ? ` (lagbhag ${remText} baad)` : ''} nayi request bhej sakte ho aur mujhse chat kar sakte ho.${ownerLine}`;
+  }
+  return `Bhai aapki chat par abhi temporary limit lagi hui hai. Thodi der baad sirf genuine kaam ya payment ke liye message karna.${ownerLine}`;
+}
+
+function getRecentRejectionCountForLead(leadId: string, resetAtIso?: string | null): number {
+  const tenHoursAgo = Date.now() - PAYMENT_REJECTION_LOCK_MS;
+  const resetTs = resetAtIso ? Date.parse(resetAtIso) : NaN;
+  const sinceMs = Number.isFinite(resetTs) ? Math.max(tenHoursAgo, resetTs) : tenHoursAgo;
+  return paymentRequests.filter((r) => {
+    if (r.leadId !== leadId || r.status !== 'rejected') return false;
+    const revTs = r.reviewedAt ? Date.parse(r.reviewedAt) : Date.parse(r.createdAt);
+    return Number.isFinite(revTs) && revTs >= sinceMs;
+  }).length;
 }
 
 export function setLeadBlockedState(leadId: string, blocked: boolean): CustomerLead | null {
@@ -583,7 +650,12 @@ export function setLeadBlockedState(leadId: string, blocked: boolean): CustomerL
   if (!lead) return null;
   lead.isBlocked = blocked;
   lead.blockedUntil = null;
-  if (!blocked) lead.spamWarnings = 0;
+  lead.blockReason = blocked ? 'owner' : null;
+  if (!blocked) {
+    lead.spamWarnings = 0;
+    lead.paymentRejections = 0;
+    lead.rejectionResetAt = new Date().toISOString();
+  }
   lead.updatedAt = new Date().toISOString();
   persistJson(LEADS_FILE, activeLeads);
   return lead;
@@ -2457,6 +2529,7 @@ function applyAntiTimepassPolicy(
     lead.spamWarnings = nextStrikes;
     if (nextStrikes >= 3) {
       lead.blockedUntil = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+      lead.blockReason = 'timepass';
     }
     persistJson(LEADS_FILE, activeLeads);
   }
@@ -2494,9 +2567,7 @@ export async function generateHumanBotReply(params: {
     const blockState = isLeadCurrentlyBlocked(params.leadId);
     if (blockState.blocked) {
       return {
-        reply: blockState.permanent
-          ? 'Bhai aapka chat account owner ke dwara limit/block kiya gaya hai.'
-          : 'Bhai aapki chat par abhi temporary limit lagi hui hai. Thodi der baad sirf genuine kaam ya payment ke liye message karna.',
+        reply: buildBlockedReplyMessage(blockState),
         sendScanner: false,
         selectedPlan: '',
         detectedIntent: 'closed',
@@ -2702,17 +2773,31 @@ export async function inspectPaymentScreenshotWithAI(params: {
   imageBuffer?: Buffer;
   imageMimeType?: string;
 }): Promise<{
+  isPaymentScreenshot: boolean;
+  verificationChecked: boolean;
+  verificationNote: string;
   utrNumber: string;
   aiDetectedAmount: string;
   aiPaymentDateTime: string;
   aiPaymentApp: string;
 }> {
-  const empty = {
+  const uncheckedResult = {
+    isPaymentScreenshot: true,
+    verificationChecked: false,
+    verificationNote: 'AI check unavailable',
     utrNumber: '',
     aiDetectedAmount: '',
     aiPaymentDateTime: '',
     aiPaymentApp: '',
   };
+
+  // Allow synthetic SVG test receipts from the built-in Simulator button
+  if (params.screenshotUrl.startsWith('data:image/svg+xml')) {
+    return {
+      ...uncheckedResult,
+      verificationNote: 'Simulator test receipt',
+    };
+  }
 
   let base64Data = '';
   let mimeType = params.imageMimeType || 'image/jpeg';
@@ -2737,7 +2822,7 @@ export async function inspectPaymentScreenshotWithAI(params: {
   }
 
   if (!base64Data) {
-    return empty;
+    return uncheckedResult;
   }
 
   try {
@@ -2747,12 +2832,23 @@ export async function inspectPaymentScreenshotWithAI(params: {
           { type: 'image', data: base64Data, mime_type: mimeType },
           {
             type: 'text',
-            text: `Inspect this Indian UPI payment screenshot carefully.
-Extract:
-1. utrNumber: The exact ${behaviorRules.utrDigitsRequired}-digit UTR / UPI Ref No. / Reference ID / UPI Transaction ID visible in the image (digits only, or empty string if not clearly visible/cutoff).
-2. amountText: Paid amount (e.g. "₹1,499" or "₹499"), or empty string if not visible.
-3. paymentDateTime: Exact Date and Time shown on the receipt (e.g. "15 Dec 2026, 09:42 PM"), or empty string if not visible.
-4. paymentApp: App name like "PhonePe", "Google Pay", "Paytm", "BHIM", or "UPI".`,
+            text: `You are a strict payment verification inspector for an Indian UPI business.
+First verify whether this image ACTUALLY shows real payment details and is GENUINELY a completed/sent/processing UPI or bank payment screenshot (PhonePe, Google Pay, Paytm, BHIM, Amazon Pay, CRED, Navi, FamPay, Super.money, bank UPI/IMPS/NEFT receipt).
+To set isPaymentScreenshot = TRUE, the image MUST clearly show real payment details (at minimum: a visible paid/transferred amount AND payment status such as Paid/Successful/Completed/Sent/Processing OR a visible UPI Ref/UTR/Transaction ID on a real payment app receipt screen).
+
+Mark isPaymentScreenshot = FALSE for:
+- Selfies, personal photos, memes, wallpapers, game screenshots, Telegram/WhatsApp chat screenshots
+- Blank/black/blurry unreadable images, stickers, unrelated documents
+- Unpaid QR codes / scanner images, app home screens, bank balance checks, payment-failed / cancelled / declined screens
+- Anything that does NOT contain real payment receipt details.
+
+Also extract:
+1. isPaymentScreenshot: boolean (true ONLY if genuinely a payment screenshot with visible payment details).
+2. verificationNote: Short reason (e.g. "Valid PhonePe payment receipt" or "Not a payment screenshot - chat/selfie/random image").
+3. utrNumber: The exact ${behaviorRules.utrDigitsRequired}-digit UTR / UPI Ref No. / Reference ID / UPI Transaction ID visible in the image (digits only, or empty string if not clearly visible/cutoff).
+4. amountText: Paid amount (e.g. "₹1,499" or "₹499"), or empty string if not visible.
+5. paymentDateTime: Exact Date and Time shown on the receipt (e.g. "15 Dec 2026, 09:42 PM"), or empty string if not visible.
+6. paymentApp: App name like "PhonePe", "Google Pay", "Paytm", "BHIM", or "UPI".`,
           },
         ],
         response_format: {
@@ -2761,35 +2857,52 @@ Extract:
           schema: {
             type: 'object',
             properties: {
+              isPaymentScreenshot: { type: 'boolean' },
+              verificationNote: { type: 'string' },
               utrNumber: { type: 'string' },
               amountText: { type: 'string' },
               paymentDateTime: { type: 'string' },
               paymentApp: { type: 'string' },
             },
-            required: ['utrNumber', 'amountText', 'paymentDateTime', 'paymentApp'],
+            required: [
+              'isPaymentScreenshot',
+              'verificationNote',
+              'utrNumber',
+              'amountText',
+              'paymentDateTime',
+              'paymentApp',
+            ],
           },
         },
       },
       15000,
-      'Payment screenshot OCR',
+      'Payment screenshot verify + OCR',
     );
 
     const parsed = JSON.parse((resp.output_text ?? '{}').trim()) as {
+      isPaymentScreenshot?: boolean;
+      verificationNote?: string;
       utrNumber?: string;
       amountText?: string;
       paymentDateTime?: string;
       paymentApp?: string;
     };
-    const extractedUtr = extractUtrNumber(String(parsed.utrNumber ?? ''), behaviorRules.utrDigitsRequired) || '';
+    const isPayment = parsed.isPaymentScreenshot === true;
+    const extractedUtr = isPayment
+      ? extractUtrNumber(String(parsed.utrNumber ?? ''), behaviorRules.utrDigitsRequired) || ''
+      : '';
     return {
+      isPaymentScreenshot: isPayment,
+      verificationChecked: true,
+      verificationNote: String(parsed.verificationNote ?? '').trim().slice(0, 140),
       utrNumber: extractedUtr,
-      aiDetectedAmount: String(parsed.amountText ?? '').trim().slice(0, 40),
-      aiPaymentDateTime: String(parsed.paymentDateTime ?? '').trim().slice(0, 80),
-      aiPaymentApp: String(parsed.paymentApp ?? '').trim().slice(0, 40),
+      aiDetectedAmount: isPayment ? String(parsed.amountText ?? '').trim().slice(0, 40) : '',
+      aiPaymentDateTime: isPayment ? String(parsed.paymentDateTime ?? '').trim().slice(0, 80) : '',
+      aiPaymentApp: isPayment ? String(parsed.paymentApp ?? '').trim().slice(0, 40) : '',
     };
   } catch (err) {
-    console.warn('Screenshot AI OCR skipped:', err instanceof Error ? err.message : String(err));
-    return empty;
+    console.warn('Screenshot AI verification skipped:', err instanceof Error ? err.message : String(err));
+    return uncheckedResult;
   }
 }
 
@@ -2805,6 +2918,8 @@ export function createPaymentApprovalRequest(params: {
   aiDetectedAmount?: string;
   aiPaymentDateTime?: string;
   aiPaymentApp?: string;
+  aiPaymentVerified?: boolean;
+  aiVerificationNote?: string;
   ackOverrideText?: string;
   customerNote: string;
   skipScreenshotTurn?: boolean;
@@ -2841,6 +2956,8 @@ export function createPaymentApprovalRequest(params: {
     aiDetectedAmount: params.aiDetectedAmount || undefined,
     aiPaymentDateTime: params.aiPaymentDateTime || undefined,
     aiPaymentApp: params.aiPaymentApp || undefined,
+    aiPaymentVerified: params.aiPaymentVerified,
+    aiVerificationNote: params.aiVerificationNote || undefined,
     customerNote: params.customerNote.slice(0, 300),
     status: 'pending',
     createdAt: now,
@@ -2909,7 +3026,12 @@ export async function handleCustomerScreenshotSubmission(params: {
   customerNote: string;
   config?: BotConfigPayload;
 }): Promise<{
-  status: 'blocked_duplicate' | 'awaiting_utr' | 'submitted';
+  status:
+    | 'blocked_duplicate'
+    | 'blocked_rejected'
+    | 'invalid_screenshot'
+    | 'awaiting_utr'
+    | 'submitted';
   request?: PaymentApprovalRequest;
   customerTurn: ChatTurn;
   botAckTurn: ChatTurn;
@@ -2917,6 +3039,40 @@ export async function handleCustomerScreenshotSubmission(params: {
 }> {
   const now = new Date().toISOString();
   const digits = behaviorRules.utrDigitsRequired;
+
+  // 0. Block customers currently in 10-hour rejection cooldown or owner/timepass block
+  const blockState = isLeadCurrentlyBlocked(params.leadId);
+  if (blockState.blocked) {
+    delete awaitingUtrByLead[params.leadId];
+    persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+    const customerTurn: ChatTurn = {
+      id: `cust_blk_${Date.now()}`,
+      role: 'customer',
+      text: params.customerNote || 'Screenshot bheja (blocked).',
+      timestamp: now,
+    };
+    const botAckTurn: ChatTurn = {
+      id: `bot_blk_${Date.now() + 1}`,
+      role: 'bot',
+      text: buildBlockedReplyMessage(blockState),
+      timestamp: new Date(Date.now() + 120).toISOString(),
+    };
+    const lead = appendTurnsToLead({
+      id: params.leadId,
+      customerName: params.customerName,
+      customerHandle: params.customerHandle,
+      channel: params.channel,
+      telegramChatId: params.telegramChatId,
+      interestedPlan: params.planTitle,
+      status: 'closed',
+      turns: [customerTurn, botAckTurn],
+      lastMessage:
+        blockState.reason === 'payment_rejected_twice'
+          ? 'Blocked (2 rejections · 10h cooldown)'
+          : 'Blocked user screenshot ignored',
+    });
+    return { status: 'blocked_rejected', customerTurn, botAckTurn, lead };
+  }
 
   // 1. Block duplicate payment requests while one is still pending owner review
   if (behaviorRules.singlePendingRequestOnly && hasPendingPaymentRequest(params.leadId)) {
@@ -2949,17 +3105,46 @@ export async function handleCustomerScreenshotSubmission(params: {
     return { status: 'blocked_duplicate', customerTurn, botAckTurn, lead };
   }
 
-  // 2. Inspect screenshot with AI Vision (reads UTR, Date & Time, Amount automatically!)
+  // 2. Always verify with AI Vision that the image is ACTUALLY a payment screenshot (+ extract UTR/Date/Amount)
   const captionUtr = extractUtrNumber(params.customerNote || '', digits);
-  const aiMeta = behaviorRules.autoReadScreenshotUtr
-    ? await inspectPaymentScreenshotWithAI({
-        screenshotUrl: params.screenshotUrl,
-        imageBuffer: params.imageBuffer,
-        imageMimeType: params.imageMimeType,
-      })
-    : { utrNumber: '', aiDetectedAmount: '', aiPaymentDateTime: '', aiPaymentApp: '' };
+  const aiMeta = await inspectPaymentScreenshotWithAI({
+    screenshotUrl: params.screenshotUrl,
+    imageBuffer: params.imageBuffer,
+    imageMimeType: params.imageMimeType,
+  });
 
-  const detectedUtr = captionUtr || aiMeta.utrNumber;
+  // 2b. STRICTLY REJECT random / non-payment screenshots BEFORE notifying the owner!
+  if (aiMeta.verificationChecked && !aiMeta.isPaymentScreenshot) {
+    const customerTurn: ChatTurn = {
+      id: `cust_inv_${Date.now()}`,
+      role: 'customer',
+      text: params.customerNote || 'Photo bheja.',
+      timestamp: now,
+      imageUrl: params.screenshotUrl,
+      imageCaption: 'Non-Payment Image Blocked',
+      attachmentType: 'payment_screenshot',
+    };
+    const botAckTurn: ChatTurn = {
+      id: `bot_inv_${Date.now() + 1}`,
+      role: 'bot',
+      text: 'Bhai ye wrong screenshot hai, hum isko approve nahi karenge — aapne abhi payment nahi kiya hai. Kripya payment karke asli payment screenshot (PhonePe / GPay / Paytm / UPI receipt) bhejein, tabhi aapki request aage approve ke liye jayegi.',
+      timestamp: new Date(Date.now() + 150).toISOString(),
+    };
+    const lead = appendTurnsToLead({
+      id: params.leadId,
+      customerName: params.customerName,
+      customerHandle: params.customerHandle,
+      channel: params.channel,
+      telegramChatId: params.telegramChatId,
+      interestedPlan: params.planTitle,
+      status: 'ready_to_buy',
+      turns: [customerTurn, botAckTurn],
+      lastMessage: `Non-payment screenshot blocked (${aiMeta.verificationNote || 'invalid image'})`,
+    });
+    return { status: 'invalid_screenshot', customerTurn, botAckTurn, lead };
+  }
+
+  const detectedUtr = captionUtr || (behaviorRules.autoReadScreenshotUtr ? aiMeta.utrNumber : '');
 
   // 3. If UTR is ALREADY visible in screenshot/caption (or UTR check disabled), submit immediately without asking again!
   if (!behaviorRules.requireUtrWithScreenshot || detectedUtr) {
@@ -2978,6 +3163,8 @@ export async function handleCustomerScreenshotSubmission(params: {
       aiDetectedAmount: aiMeta.aiDetectedAmount,
       aiPaymentDateTime: aiMeta.aiPaymentDateTime,
       aiPaymentApp: aiMeta.aiPaymentApp,
+      aiPaymentVerified: aiMeta.verificationChecked ? aiMeta.isPaymentScreenshot : undefined,
+      aiVerificationNote: aiMeta.verificationNote,
       ackOverrideText: autoAck,
     });
     return { status: 'submitted', ...created };
@@ -3056,6 +3243,28 @@ export async function tryCompleteAwaitingUtr(params: {
 }> {
   const draft = awaitingUtrByLead[params.leadId];
   if (!draft) return { handled: false };
+
+  const blockState = isLeadCurrentlyBlocked(params.leadId);
+  if (blockState.blocked) {
+    delete awaitingUtrByLead[params.leadId];
+    persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+    return {
+      handled: true,
+      status: 'blocked_duplicate',
+      customerTurn: {
+        id: `cust_ublk_${Date.now()}`,
+        role: 'customer',
+        text: params.messageText,
+        timestamp: new Date().toISOString(),
+      },
+      botTurn: {
+        id: `bot_ublk_${Date.now() + 1}`,
+        role: 'bot',
+        text: buildBlockedReplyMessage(blockState),
+        timestamp: new Date(Date.now() + 120).toISOString(),
+      },
+    };
+  }
 
   const digits = behaviorRules.utrDigitsRequired;
   const now = new Date().toISOString();
@@ -3154,6 +3363,8 @@ export async function reviewPaymentRequest(
   request: PaymentApprovalRequest;
   deliveryTurn: ChatTurn;
   lead: CustomerLead | null;
+  lockedFor10Hours?: boolean;
+  rejectionCount?: number;
 }> {
   const req = paymentRequests.find((r) => r.id === requestId);
   if (!req) {
@@ -3168,6 +3379,10 @@ export async function reviewPaymentRequest(
   req.reviewedAt = now;
   persistJson(PAYMENTS_FILE, paymentRequests);
 
+  const lead = getLeadById(req.leadId);
+  let lockedFor10Hours = false;
+  let rejectionCount = 0;
+
   const cfg = activeConfig;
   let deliveryText = '';
   if (decision === 'approved') {
@@ -3177,8 +3392,19 @@ export async function reviewPaymentRequest(
     const utrPart = req.utrNumber ? `\nUTR Verified: ${req.utrNumber}` : '';
     deliveryText = `${cfg.profile.appDeliveryMessage}${linkPart}\nPlan: ${req.planTitle}${utrPart}`;
   } else {
-    deliveryText =
-      'Bhai abhi payment verify nahi ho payi ya screenshot/UTR match nahi hua. Kripya sahi payment screenshot aur 12-digit UTR dobara check karke bhejein.';
+    rejectionCount = getRecentRejectionCountForLead(req.leadId, lead?.rejectionResetAt);
+    if (rejectionCount >= MAX_PAYMENT_REJECTIONS_BEFORE_LOCK) {
+      lockedFor10Hours = true;
+      delete awaitingUtrByLead[req.leadId];
+      persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+      const ownerHandle = formatOwnerContactHandle(cfg);
+      const ownerLine = ownerHandle
+        ? ` Adhik jaankari ke liye mere owner se contact karein: ${ownerHandle}`
+        : ' Adhik jaankari ke liye mere owner se contact karein.';
+      deliveryText = `Bhai aapka limit full ho gaya hai — aap already ${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK} baar reject ho chuke ho. Ab aap ${PAYMENT_REJECTION_LOCK_HOURS} ghante baad hi nayi request bhej sakte ho aur mujhse chat kar sakte ho.${ownerLine}`;
+    } else {
+      deliveryText = `Bhai abhi payment verify nahi ho payi ya screenshot/UTR match nahi hua (Reject ${rejectionCount}/${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK}). Kripya sahi payment screenshot aur ${behaviorRules.utrDigitsRequired}-digit UTR dobara check karke bhejein — dhyan rahe, agar ${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK} baar reject ho gaye to aapki chat aur request ${PAYMENT_REJECTION_LOCK_HOURS} ghante ke liye band ho jayegi.`;
+    }
   }
 
   const deliveryTurn: ChatTurn = {
@@ -3209,23 +3435,39 @@ export async function reviewPaymentRequest(
     });
   }
 
-  const lead = getLeadById(req.leadId);
   if (lead) {
     if (decision === 'approved') {
       lead.status = 'approved';
       lead.approvedAt = now;
       lead.scannerSentAt = null;
+      lead.paymentRejections = 0;
+      lead.blockedUntil = null;
+      lead.blockReason = null;
+      lead.rejectionResetAt = now;
       lead.lastMessage = `Approved · App delivered (${req.planTitle})`;
+    } else if (lockedFor10Hours) {
+      lead.status = 'closed';
+      lead.paymentRejections = rejectionCount;
+      lead.blockedUntil = new Date(Date.now() + PAYMENT_REJECTION_LOCK_MS).toISOString();
+      lead.blockReason = 'payment_rejected_twice';
+      lead.lastMessage = `Rejected ${rejectionCount}/${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK} — Auto-locked for ${PAYMENT_REJECTION_LOCK_HOURS}h`;
     } else {
       lead.status = 'ready_to_buy';
-      lead.lastMessage = 'Payment rejected — requested recheck';
+      lead.paymentRejections = rejectionCount;
+      lead.lastMessage = `Payment rejected (${rejectionCount}/${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK}) — requested recheck`;
     }
     lead.updatedAt = now;
     lead.transcript = [...lead.transcript, deliveryTurn].slice(-30);
     persistJson(LEADS_FILE, activeLeads);
   }
 
-  return { request: req, deliveryTurn, lead: lead ?? null };
+  return {
+    request: req,
+    deliveryTurn,
+    lead: lead ?? null,
+    lockedFor10Hours,
+    rejectionCount,
+  };
 }
 
 export async function sendDirectOwnerReplyToLead(
@@ -3668,36 +3910,32 @@ export function buildPayNowInfoForChat(params: {
     config: cfg,
   });
 
-  const merchantName = (cfg.profile.productName || cfg.profile.botName || 'Predictor').trim().slice(0, 60);
-  const note = resolved.planTitle
-    ? `${merchantName} - ${resolved.planTitle}`.slice(0, 80)
-    : merchantName;
+  const cleanUpiId = upiId.replace(/\s+/g, '');
+  if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(cleanUpiId)) return null;
 
-  const upiQuery = new URLSearchParams({
-    pa: upiId,
-    pn: merchantName,
-    cu: 'INR',
-    tn: note,
-  });
-  if (resolved.amountInr && resolved.amountInr > 0) {
-    upiQuery.set('am', String(resolved.amountInr));
+  // Keep UPI intent strictly clean (no tn/note keywords like "Smart Predictor Pro",
+  // no mismatched pn, literal "@" and decimal ".00" amount) so PhonePe/GPay/Paytm don't flag or fail.
+  const upiParts = [`pa=${cleanUpiId}`];
+  const hasAmt = Boolean(resolved.amountInr && resolved.amountInr > 0);
+  if (hasAmt) {
+    upiParts.push(`am=${Number(resolved.amountInr).toFixed(2)}`);
   }
-  const upiUri = `upi://pay?${upiQuery.toString()}`;
+  upiParts.push('cu=INR');
+  const upiUri = `upi://pay?${upiParts.join('&')}`;
 
-  const redirectQuery = new URLSearchParams({
-    pa: upiId,
-    pn: merchantName,
-    tn: note,
-  });
-  if (resolved.amountInr && resolved.amountInr > 0) {
-    redirectQuery.set('am', String(resolved.amountInr));
+  const redirectQuery = new URLSearchParams({ pa: cleanUpiId });
+  if (hasAmt) {
+    redirectQuery.set('am', Number(resolved.amountInr).toFixed(2));
+  }
+  if (resolved.planTitle) {
+    redirectQuery.set('plan', resolved.planTitle.slice(0, 60));
   }
 
   const base = getPublicBaseUrl();
   const redirectUrl = base ? `${base}/pay/upi?${redirectQuery.toString()}` : upiUri;
 
   return {
-    label: resolved.amountInr ? `Pay Now (₹${resolved.amountInr})` : 'Pay Now (UPI)',
+    label: hasAmt ? `Pay Now (₹${resolved.amountInr})` : 'Pay Now (UPI)',
     url: redirectUrl,
     upiUri,
     amount: resolved.amountInr ?? undefined,
@@ -3802,7 +4040,9 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
           text:
             decision === 'approved'
               ? `Approved! ${reviewed.request.customerName} ko app link direct bhej diya gaya hai.`
-              : `Rejected. ${reviewed.request.customerName} ko dobara sahi screenshot bhejne ko bol diya hai.`,
+              : reviewed.lockedFor10Hours
+                ? `Rejected (${reviewed.rejectionCount}/${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK}). ${reviewed.request.customerName} ko ${PAYMENT_REJECTION_LOCK_HOURS} ghante ke liye auto-lock kar diya gaya hai — ab 10 ghante tak unka message/request nahi aayega.`
+                : `Rejected (${reviewed.rejectionCount}/${MAX_PAYMENT_REJECTIONS_BEFORE_LOCK}). ${reviewed.request.customerName} ko warning ke saath sahi screenshot bhejne ko bol diya hai.`,
         });
       } catch (err) {
         await callTelegramApi(token, 'sendMessage', {
@@ -3827,13 +4067,13 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
   const customerHandle = from.username ? `@${String(from.username)}` : `ID:${String(from.id ?? '')}`;
   const leadId = `tg_${chatId}`;
 
-  // Check if user is currently blocked / temporarily rate-limited
+  // Check if user is currently blocked / in 10h rejection cooldown / temporarily rate-limited
   const blockState = isLeadCurrentlyBlocked(leadId);
   if (blockState.blocked) {
     if (!blockState.permanent) {
       await callTelegramApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: 'Bhai aapki chat par abhi temporary limit lagi hui hai. Thodi der baad sirf genuine predictor ya payment ke liye message karna.',
+        text: buildBlockedReplyMessage(blockState),
       }).catch(() => {});
     }
     return;
@@ -3847,9 +4087,15 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
       : req.amountInr
         ? ` (${formatInr(req.amountInr)})`
         : '';
+    const verifyPart =
+      req.aiPaymentVerified === true
+        ? '\nAI Verify: Payment Screenshot Confirmed'
+        : req.aiVerificationNote
+          ? `\nAI Verify: ${req.aiVerificationNote}`
+          : '';
     const captionText = `New Payment Approval Request\nCustomer: ${req.customerName} (${req.customerHandle})\nPlan: ${req.planTitle}${amountPart}\nUTR / Ref ID: ${
       req.utrNumber || 'Not Provided'
-    }${datePart}\nNote: ${req.customerNote}`;
+    }${datePart}${verifyPart}\nNote: ${req.customerNote}`;
     const replyMarkup = {
       inline_keyboard: [
         [

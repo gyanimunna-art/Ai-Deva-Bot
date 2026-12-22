@@ -184,7 +184,12 @@ export function SimulatorView({
         }),
       });
       const data = (await res.json()) as {
-        status?: 'blocked_duplicate' | 'awaiting_utr' | 'submitted';
+        status?:
+          | 'blocked_duplicate'
+          | 'blocked_rejected'
+          | 'invalid_screenshot'
+          | 'awaiting_utr'
+          | 'submitted';
         request?: PaymentApprovalRequest;
         customerTurn?: ChatTurn;
         botAckTurn?: ChatTurn;

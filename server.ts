@@ -8,6 +8,7 @@ import {
   analyzeOwnerModificationCommand,
   analyzeOwnerVoiceTraining,
   appendTurnsToLead,
+  buildBlockedReplyMessage,
   buildPayNowInfoForChat,
   clearCompletedPaymentHistory,
   clearCustomScannerImage,
@@ -28,6 +29,7 @@ import {
   handleTelegramWebhookUpdate,
   hydrateLeadsFromCloud,
   hydrateServerStateFromRemote,
+  isLeadCurrentlyBlocked,
   readScreenshotFile,
   restoreFullBotBackup,
   reviewPaymentRequest,
@@ -247,25 +249,40 @@ async function startServer() {
   // Universal UPI App Chooser redirect page for Telegram "Pay Now" button
   app.get('/pay/upi', (req, res) => {
     const activeCfg = getActiveBotConfig();
-    const rawPa = str(req.query.pa, 120) || activeCfg.profile.upiId;
-    const pa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(rawPa) ? rawPa : activeCfg.profile.upiId;
+    const rawPa = str(req.query.pa, 120).replace(/\s+/g, '') || activeCfg.profile.upiId.trim();
+    const pa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(rawPa) ? rawPa : activeCfg.profile.upiId.trim();
     if (!pa) {
       res.status(400).send('UPI ID is not configured yet.');
       return;
     }
 
-    const pn = str(req.query.pn, 80) || activeCfg.profile.productName || 'Smart Predictor';
-    const tn = str(req.query.tn, 100) || activeCfg.profile.productName || 'Predictor Plan';
+    // Display-only plan label on the webpage (never injected into upi://pay note or payee name)
+    const displayPlan =
+      str(req.query.plan, 60) ||
+      str(req.query.tn, 80) ||
+      activeCfg.profile.productName ||
+      'Plan Payment';
     const amNum = Number(req.query.am);
     const hasAmount = Number.isFinite(amNum) && amNum > 0 && amNum <= 1000000;
-    const amStr = hasAmount ? String(Math.round(amNum)) : '';
+    const amDisplay = hasAmount ? (Number.isInteger(amNum) ? String(amNum) : amNum.toFixed(2)) : '';
+    const amFixed = hasAmount ? amNum.toFixed(2) : '';
 
-    const upiParams = new URLSearchParams({ pa, pn, cu: 'INR', tn });
-    if (amStr) upiParams.set('am', amStr);
-    const upiUrl = `upi://pay?${upiParams.toString()}`;
-    const androidIntentUrl = `intent://pay?${upiParams.toString()}#Intent;scheme=upi;end`;
+    // Clean NPCI UPI query: literal "@", decimal ".00" amount, NO "tn" note ("Smart Predictor Pro"),
+    // NO mismatched "pn" so PhonePe / GPay / Paytm pull the real bank-verified holder name directly.
+    const upiParts = [`pa=${pa}`];
+    if (amFixed) upiParts.push(`am=${amFixed}`);
+    upiParts.push('cu=INR');
+    const cleanUpiQuery = upiParts.join('&');
 
-    const safeDisplayAmount = amStr ? `₹${Number(amStr).toLocaleString('en-IN')}` : 'Plan Amount';
+    const upiUrl = `upi://pay?${cleanUpiQuery}`;
+    const androidIntentUrl = `intent://pay?${cleanUpiQuery}#Intent;scheme=upi;end`;
+    const phonePeUrl = `phonepe://pay?${cleanUpiQuery}`;
+    const paytmUrl = `paytmmp://pay?${cleanUpiQuery}`;
+    const gpayUrl = `tez://upi/pay?${cleanUpiQuery}`;
+
+    const safeDisplayAmount = amDisplay
+      ? `₹${Number(amDisplay).toLocaleString('en-IN')}`
+      : 'Plan Amount';
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -279,38 +296,53 @@ async function startServer() {
     .badge { display: inline-block; background: #e0f2fe; color: #0369a1; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; }
     h1 { margin: 12px 0 4px; font-size: 32px; font-weight: 700; }
     .note { margin: 0 0 16px; font-size: 13px; color: #475569; }
-    .upi-box { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 10px 12px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .upi-box { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 10px 12px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .upi-id { font-family: monospace; font-size: 13px; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .copy-btn { background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; color: #334155; }
-    .pay-btn { display: block; width: 100%; padding: 14px 18px; background: #0284c7; color: #fff; text-decoration: none; font-weight: 600; font-size: 15px; border-radius: 12px; margin-bottom: 10px; }
+    .copy-btn { background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; color: #334155; flex-shrink: 0; }
+    .pay-btn { display: block; width: 100%; padding: 14px 18px; background: #0284c7; color: #fff; text-decoration: none; font-weight: 700; font-size: 15px; border-radius: 12px; margin-bottom: 10px; }
+    .app-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+    .app-btn { display: block; padding: 10px 6px; background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 10px; text-decoration: none; font-size: 12.5px; font-weight: 600; }
     .alt-btn { display: block; width: 100%; padding: 11px 16px; background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; text-decoration: none; font-weight: 600; font-size: 13px; border-radius: 10px; }
-    .hint { margin-top: 16px; font-size: 12px; color: #64748b; line-height: 1.5; }
+    .hint { margin-top: 14px; font-size: 12px; color: #64748b; line-height: 1.5; }
   </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">${escapeHtml(tn)}</span>
+    <span class="badge">${escapeHtml(displayPlan)}</span>
     <h1>${escapeHtml(safeDisplayAmount)}</h1>
-    <p class="note">${escapeHtml(pn)}</p>
+    <p class="note">Safe Direct UPI Checkout</p>
     <div class="upi-box">
       <span class="upi-id" id="upiText">${escapeHtml(pa)}</span>
       <button type="button" class="copy-btn" onclick="copyUpi()">Copy UPI</button>
     </div>
     <a class="pay-btn" href="${escapeHtml(upiUrl)}">Open UPI App &amp; Pay ${escapeHtml(safeDisplayAmount)}</a>
-    <a class="alt-btn" href="${escapeHtml(androidIntentUrl)}">Choose PhonePe / GPay / Paytm / Bank App</a>
-    <p class="hint">Agar UPI app khud open na ho to upar <strong>Open UPI App</strong> par tap karein. Payment ke baad screenshot aur 12-digit UTR Telegram bot chat me bhej dein.</p>
+    <div class="app-grid">
+      <a class="app-btn" href="${escapeHtml(phonePeUrl)}">PhonePe</a>
+      <a class="app-btn" href="${escapeHtml(paytmUrl)}">Paytm</a>
+      <a class="app-btn" href="${escapeHtml(gpayUrl)}">GPay</a>
+    </div>
+    <a class="alt-btn" href="${escapeHtml(androidIntentUrl)}">Choose Any Other UPI App</a>
+    <p class="hint">Agar kisi app me direct payment fail ho to upar <strong>Copy UPI</strong> karke apna UPI app kholen aur direct <strong>${escapeHtml(safeDisplayAmount)}</strong> bhej dein. Payment ke baad screenshot Telegram bot chat me bhej dein.</p>
   </div>
   <script>
-    const targetUpi = ${JSON.stringify(upiUrl)};
     function copyUpi() {
       const txt = ${JSON.stringify(pa)};
-      if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
-      const btn = document.querySelector('.copy-btn');
-      if (btn) btn.textContent = 'Copied!';
+      const done = function() {
+        const btn = document.querySelector('.copy-btn');
+        if (btn) btn.textContent = 'Copied!';
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(function() { fallbackCopy(txt); done(); });
+      } else {
+        fallbackCopy(txt); done();
+      }
     }
-    setTimeout(function() {
-      try { window.location.href = targetUpi; } catch (e) {}
-    }, 120);
+    function fallbackCopy(val) {
+      const ta = document.createElement('textarea');
+      ta.value = val; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+    }
   </script>
 </body>
 </html>`;
@@ -846,6 +878,35 @@ async function startServer() {
       const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : '';
       const sessionId = str(body.sessionId, 60, 'sim_default').replace(/[^a-zA-Z0-9_-]/g, '_');
       const customerName = str(body.customerName, 80, 'Demo Customer');
+      const simVoiceLeadId = `sim_${sessionId}`;
+
+      // Block 10h-locked/banned users BEFORE spending Gemini transcription quota
+      const blockState = isLeadCurrentlyBlocked(simVoiceLeadId);
+      if (blockState.blocked) {
+        const now = new Date().toISOString();
+        const blockedMsg = buildBlockedReplyMessage(blockState);
+        res.json({
+          customerTurn: {
+            id: `sim_v_${Date.now()}`,
+            role: 'customer',
+            text: '[Voice Note]',
+            timestamp: now,
+            attachmentType: 'voice_note',
+          },
+          botTurn: {
+            id: `sim_b_${Date.now() + 1}`,
+            role: 'bot',
+            text: blockedMsg,
+            timestamp: new Date(Date.now() + 100).toISOString(),
+          },
+          sendScanner: false,
+          selectedPlan: '',
+          detectedIntent: 'closed',
+          blocked: true,
+        });
+        return;
+      }
+
       const { base64, mimeType } = parseMediaDataUrl(dataUrl, 'audio/', 10 * 1024 * 1024);
 
       const transcript =
@@ -871,10 +932,9 @@ async function startServer() {
         history,
         config: cfg,
         isVoiceInput: true,
-        leadId: `sim_${sessionId}`,
+        leadId: simVoiceLeadId,
       });
 
-      const simVoiceLeadId = `sim_${sessionId}`;
       const payBtn = result.sendScanner
         ? buildPayNowInfoForChat({
             selectedPlan: result.selectedPlan,
