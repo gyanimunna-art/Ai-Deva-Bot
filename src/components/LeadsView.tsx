@@ -10,6 +10,7 @@ import {
   ShieldOff,
   ShoppingBag,
 } from 'lucide-react';
+import { authFetch } from '../lib/adminAuth.ts';
 import { useState } from 'react';
 import type { CustomerLead, LeadStatus } from '../types/bot.ts';
 
@@ -94,7 +95,7 @@ export function LeadsView({
     setBlockBusy(true);
     try {
       const nextBlocked = !lead.isBlocked;
-      const res = await fetch(`/api/bot/leads/${encodeURIComponent(lead.id)}/block`, {
+      const res = await authFetch(`/api/bot/leads/${encodeURIComponent(lead.id)}/block`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ blocked: nextBlocked }),
@@ -120,7 +121,7 @@ export function LeadsView({
     if (!activeLead || !replyDraft.trim() || replyBusy) return;
     setReplyBusy(true);
     try {
-      const res = await fetch(`/api/bot/leads/${encodeURIComponent(activeLead.id)}/reply`, {
+      const res = await authFetch(`/api/bot/leads/${encodeURIComponent(activeLead.id)}/reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: replyDraft.trim() }),

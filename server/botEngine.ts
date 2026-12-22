@@ -2,6 +2,11 @@ import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  getAdminCredentialSnapshot,
+  hydrateAdminCredentialFromRemote,
+  setAdminCredentialChangeHook,
+} from './adminAuth.ts';
 import { DEFAULT_BOT_CONFIG } from '../src/data/defaultBotConfig.ts';
 import type {
   BotBehaviorRules,
@@ -230,6 +235,7 @@ function buildRemoteStateSnapshot() {
     broadcasts: broadcastLogs.slice(0, 50),
     webhookMeta,
     awaitingUtrByLead,
+    adminCredential: getAdminCredentialSnapshot(),
   };
 }
 
@@ -264,6 +270,10 @@ function scheduleRemoteStateSave() {
     void pushRemoteStateToUpstash();
   }, 450);
 }
+
+setAdminCredentialChangeHook(() => {
+  scheduleRemoteStateSave();
+});
 
 export async function hydrateServerStateFromRemote(): Promise<boolean> {
   const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
@@ -321,6 +331,9 @@ export async function hydrateServerStateFromRemote(): Promise<boolean> {
       if (snap.awaitingUtrByLead && typeof snap.awaitingUtrByLead === 'object') {
         awaitingUtrByLead = snap.awaitingUtrByLead;
         persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+      }
+      if (snap.adminCredential) {
+        hydrateAdminCredentialFromRemote(snap.adminCredential);
       }
       pruneOldCompletedPayments();
       console.log('Restored bot configuration, plans, QR & state from Upstash cloud backup.');

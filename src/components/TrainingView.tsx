@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { authFetch } from '../lib/adminAuth.ts';
 import type {
   BotBehaviorRules,
   BotConfigPayload,
@@ -298,7 +299,7 @@ export function TrainingView({
     clearAttachments();
 
     try {
-      const res = await fetch('/api/bot/train/ai', {
+      const res = await authFetch('/api/bot/train/ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -454,7 +455,7 @@ export function TrainingView({
     if (runningFollowups) return;
     setRunningFollowups(true);
     try {
-      const res = await fetch('/api/bot/followups/run', { method: 'POST' });
+      const res = await authFetch('/api/bot/followups/run', { method: 'POST' });
       const data = (await res.json()) as { sentCount?: number; error?: string };
       if (!res.ok) throw new Error(data.error || 'Reminder send failed.');
       onNotify?.(

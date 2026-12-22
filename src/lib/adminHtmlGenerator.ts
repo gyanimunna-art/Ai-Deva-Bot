@@ -879,12 +879,75 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     .sim-c { background: #FFFFFF; color: var(--ink); }
     .sim-b { background: var(--accent-soft); border-color: var(--accent-border); color: var(--ink); }
 
+    body.auth-locked > *:not(#authOverlay) { display: none !important; }
+    .auth-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 390px;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: var(--shadow-lg);
+    }
+    .auth-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+    .auth-err {
+      margin-top: 10px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: var(--red-dim);
+      border: 1px solid var(--red-border);
+      color: var(--red-text);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { transition: none !important; animation: none !important; }
     }
   </style>
 </head>
-<body>
+<body class="auth-locked">
+  <div id="authOverlay" class="auth-overlay">
+    <div class="auth-card">
+      <div class="auth-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      </div>
+      <h2 id="authTitle" style="font-size:20px;font-weight:700;color:var(--ink);">Owner Panel Locked</h2>
+      <p id="authDesc" style="font-size:13px;color:var(--muted);margin-top:6px;line-height:1.5;">Verifying security status...</p>
+      <form id="authForm" onsubmit="submitOwnerAuth(event)" style="margin-top:16px;display:flex;flex-direction:column;gap:12px;">
+        <div>
+          <label id="authPassLbl" class="lbl" for="authPassInput">Owner Password</label>
+          <input id="authPassInput" class="input" type="password" autocomplete="current-password" placeholder="Enter password" />
+        </div>
+        <div id="authConfirmWrap" class="hidden">
+          <label class="lbl" for="authConfirmInput">Confirm Password</label>
+          <input id="authConfirmInput" class="input" type="password" autocomplete="new-password" placeholder="Password dubara likhein" />
+        </div>
+        <div id="authErrBox" class="auth-err hidden"></div>
+        <button id="authSubmitBtn" type="submit" class="btn btn-accent" style="width:100%;padding:11px 14px;">Unlock Control Panel</button>
+      </form>
+    </div>
+  </div>
   <header>
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
@@ -904,6 +967,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         Sync
       </button>
+      <button type="button" class="hdr-btn" onclick="logoutOwner()" title="Lock Panel">Lock</button>
     </div>
   </header>
 
@@ -1331,6 +1395,12 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     const STORAGE_URL_KEY = 'predictor_admin_server_url_v1';
     const STORAGE_SNAPSHOT_KEY = 'predictor_admin_snapshot_v1';
 
+    // Strictly in-memory session token (never stored in localStorage/sessionStorage)
+    let AUTH_TOKEN = '';
+    let AUTH_NEEDS_SETUP = false;
+    let pollTimer = null;
+    const shotBlobCache = new Map();
+
     let SERVER_URL = '';
     if (localStorage.getItem(STORAGE_URL_KEY)) {
       SERVER_URL = localStorage.getItem(STORAGE_URL_KEY).replace(/\\/+$/, '');
@@ -1338,6 +1408,135 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       SERVER_URL = location.origin.replace(/\\/+$/, '');
     } else {
       SERVER_URL = DEFAULT_SERVER_URL;
+    }
+
+    function showAuthLock(msg, needsSetup) {
+      AUTH_TOKEN = '';
+      if (typeof needsSetup === 'boolean') AUTH_NEEDS_SETUP = needsSetup;
+      document.body.classList.add('auth-locked');
+      document.getElementById('authOverlay').classList.remove('hidden');
+      document.getElementById('authTitle').textContent = AUTH_NEEDS_SETUP ? 'Set Owner Password' : 'Owner Panel Locked';
+      document.getElementById('authDesc').textContent = AUTH_NEEDS_SETUP
+        ? 'One-time setup: Strong password set karein taaki koi aur is link se open na kar sake.'
+        : 'Yeh control panel protected hai. Aage badhne ke liye Owner Password dalein.';
+      document.getElementById('authPassLbl').textContent = AUTH_NEEDS_SETUP ? 'New Owner Password (min 8 chars)' : 'Owner Password';
+      document.getElementById('authPassInput').autocomplete = AUTH_NEEDS_SETUP ? 'new-password' : 'current-password';
+      document.getElementById('authConfirmWrap').classList.toggle('hidden', !AUTH_NEEDS_SETUP);
+      document.getElementById('authSubmitBtn').textContent = AUTH_NEEDS_SETUP ? 'Lock Panel & Continue' : 'Unlock Control Panel';
+      const errBox = document.getElementById('authErrBox');
+      if (msg) {
+        errBox.textContent = msg;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.classList.add('hidden');
+      }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    async function checkAuthStatus() {
+      if (!SERVER_URL) {
+        showAuthLock('Server URL configured nahi hai.', false);
+        return;
+      }
+      try {
+        const res = await fetch(SERVER_URL + '/api/auth/status', {
+          headers: AUTH_TOKEN ? { Authorization: 'Bearer ' + AUTH_TOKEN } : {},
+          cache: 'no-store'
+        });
+        const data = await res.json();
+        AUTH_NEEDS_SETUP = Boolean(data.needsSetup);
+        if (data.authenticated && AUTH_TOKEN) {
+          document.body.classList.remove('auth-locked');
+          document.getElementById('authOverlay').classList.add('hidden');
+          refreshAll(false);
+          if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 12000);
+        } else {
+          showAuthLock('', AUTH_NEEDS_SETUP);
+        }
+      } catch (e) {
+        showAuthLock('Server se connect nahi ho paya. Dubara try karein.', false);
+      }
+    }
+
+    async function submitOwnerAuth(ev) {
+      ev.preventDefault();
+      const pass = document.getElementById('authPassInput').value || '';
+      const confirm = document.getElementById('authConfirmInput').value || '';
+      if (AUTH_NEEDS_SETUP) {
+        if (pass.trim().length < 8) { showAuthLock('Kam se kam 8 characters ka strong password rakhein.', true); return; }
+        if (pass !== confirm) { showAuthLock('Dono password match nahi kar rahe.', true); return; }
+      } else if (!pass) {
+        showAuthLock('Owner Password dalein.', false); return;
+      }
+      const btn = document.getElementById('authSubmitBtn');
+      btn.disabled = true;
+      btn.textContent = 'Verifying...';
+      try {
+        const ep = AUTH_NEEDS_SETUP ? '/api/auth/setup' : '/api/auth/login';
+        const res = await fetch(SERVER_URL + ep, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pass })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.token) {
+          if (data.needsSetup) AUTH_NEEDS_SETUP = true;
+          throw new Error(data.error || 'Access denied.');
+        }
+        AUTH_TOKEN = data.token;
+        AUTH_NEEDS_SETUP = false;
+        document.getElementById('authPassInput').value = '';
+        document.getElementById('authConfirmInput').value = '';
+        document.getElementById('authErrBox').classList.add('hidden');
+        document.body.classList.remove('auth-locked');
+        document.getElementById('authOverlay').classList.add('hidden');
+        refreshAll(false);
+        if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 12000);
+      } catch (err) {
+        showAuthLock(err.message || 'Sign in failed.', AUTH_NEEDS_SETUP);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = AUTH_NEEDS_SETUP ? 'Lock Panel & Continue' : 'Unlock Control Panel';
+      }
+    }
+
+    async function logoutOwner() {
+      const tok = AUTH_TOKEN;
+      AUTH_TOKEN = '';
+      if (tok && SERVER_URL) {
+        fetch(SERVER_URL + '/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + tok }
+        }).catch(() => {});
+      }
+      for (const blobUrl of shotBlobCache.values()) { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }
+      shotBlobCache.clear();
+      showAuthLock('Panel lock kar diya gaya hai.', false);
+    }
+
+    async function fetchProtectedBlobUrl(url) {
+      if (!url || !url.includes('/api/bot/screenshots/')) return url;
+      if (shotBlobCache.has(url)) return shotBlobCache.get(url);
+      try {
+        const res = await fetch(url, { headers: AUTH_TOKEN ? { Authorization: 'Bearer ' + AUTH_TOKEN } : {} });
+        if (!res.ok) return '';
+        const blob = await res.blob();
+        const bUrl = URL.createObjectURL(blob);
+        shotBlobCache.set(url, bUrl);
+        return bUrl;
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function hydrateProtectedImages() {
+      document.querySelectorAll('img[data-auth-src]').forEach(img => {
+        const target = img.getAttribute('data-auth-src');
+        if (!target) return;
+        fetchProtectedBlobUrl(target).then(resolved => {
+          if (resolved) img.src = resolved;
+        });
+      });
     }
 
     let state = {
@@ -1410,13 +1609,19 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
     async function api(path, opts) {
       if (!SERVER_URL) throw new Error('Pehle Server tab me apna Render URL save karein.');
+      const headers = {
+        'Content-Type': 'application/json',
+        ...((opts && opts.headers) || {})
+      };
+      if (AUTH_TOKEN) headers['Authorization'] = 'Bearer ' + AUTH_TOKEN;
       const res = await fetch(SERVER_URL + path, {
         ...(opts || {}),
-        headers: {
-          'Content-Type': 'application/json',
-          ...((opts && opts.headers) || {})
-        }
+        headers
       });
+      if (res.status === 401) {
+        showAuthLock('Session expire ho gaya. Kripya dubara sign in karein.');
+        throw new Error('Authentication required');
+      }
       const text = await res.text();
       let data = {};
       try { data = JSON.parse(text); } catch (e) { throw new Error('Invalid server response (' + res.status + ').'); }
@@ -1470,10 +1675,12 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       showToast('Copied: ' + txt);
     }
 
-    function zoomImage(url, title) {
+    async function zoomImage(url, title) {
       document.getElementById('modalCaption').textContent = title || 'Payment Screenshot';
-      document.getElementById('modalImg').src = url;
+      document.getElementById('modalImg').src = '';
       document.getElementById('imgModal').classList.remove('hidden');
+      const resolved = await fetchProtectedBlobUrl(url);
+      if (resolved) document.getElementById('modalImg').src = resolved;
     }
 
     async function reviewPay(id, decision) {
@@ -1557,7 +1764,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           '<div class="meta-line" style="margin-top:10px;"><span>Uploaded:</span><span class="mono">' + esc(fmtTime(p.createdAt)) + '</span><span>&middot;</span><span>' + esc(p.customerNote || '') + '</span></div>' +
           (shot
             ? '<div class="shot-wrap" onclick="zoomImage(' + esc(JSON.stringify(shot)) + ', ' + esc(JSON.stringify(p.customerName + ' — ' + (p.utrNumber || 'Receipt'))) + ')">' +
-                '<img class="shot-img" src="' + esc(shot) + '" alt="Payment Screenshot" />' +
+                (shot.includes('/api/bot/screenshots/')
+                  ? '<img class="shot-img" data-auth-src="' + esc(shot) + '" src="" alt="Payment Screenshot" />'
+                  : '<img class="shot-img" src="' + esc(shot) + '" alt="Payment Screenshot" />') +
                 '<span class="shot-zoom-tag">Tap to Zoom</span>' +
               '</div>'
             : '') +
@@ -2310,6 +2519,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     }
 
     async function refreshAll(showConfirmToast) {
+      if (!AUTH_TOKEN) return;
       try {
         const [health, status, pays, leads, bcs, cfg, logsResp, behResp] = await Promise.all([
           api('/health'),
@@ -2364,6 +2574,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
         updateKpis();
         renderPayments();
+        hydrateProtectedImages();
         renderLeads();
         renderBroadcasts();
         renderTrainLogs();
@@ -2379,8 +2590,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     document.getElementById('serverUrlInput').value = SERVER_URL || '';
     renderSimFeed();
     renderBackupStatus();
-    refreshAll(false);
-    setInterval(() => refreshAll(false), 12000);
+    checkAuthStatus();
   </script>
 </body>
 </html>`;

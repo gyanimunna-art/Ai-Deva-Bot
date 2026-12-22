@@ -20,6 +20,8 @@ import type {
   PaymentApprovalRequest,
   ReplyLanguage,
 } from '../types/bot.ts';
+import { authFetch } from '../lib/adminAuth.ts';
+import { AuthImage } from './AuthImage.tsx';
 import { BotAvatar } from './BotAvatar.tsx';
 
 interface SimulatorViewProps {
@@ -131,7 +133,7 @@ export function SimulatorView({
     setSending(true);
 
     try {
-      const res = await fetch('/api/bot/simulate', {
+      const res = await authFetch('/api/bot/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -171,7 +173,7 @@ export function SimulatorView({
     setErrorMsg(null);
     setSending(true);
     try {
-      const res = await fetch('/api/bot/simulate-payment', {
+      const res = await authFetch('/api/bot/simulate-payment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -227,7 +229,7 @@ export function SimulatorView({
     setSending(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/bot/simulate-voice', {
+      const res = await authFetch('/api/bot/simulate-voice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -396,7 +398,7 @@ export function SimulatorView({
                 >
                   {turn.imageUrl && (
                     <div className="rounded-lg overflow-hidden border border-slate-200 bg-white">
-                      <img
+                      <AuthImage
                         src={turn.imageUrl}
                         alt={turn.imageCaption || 'Attachment'}
                         referrerPolicy="no-referrer"
@@ -602,7 +604,7 @@ export function SimulatorView({
             </div>
 
             <div className="rounded-lg overflow-hidden border border-slate-200 bg-slate-50">
-              <img
+              <AuthImage
                 src={sessionPendingPayment.screenshotUrl}
                 alt="Customer payment screenshot"
                 referrerPolicy="no-referrer"

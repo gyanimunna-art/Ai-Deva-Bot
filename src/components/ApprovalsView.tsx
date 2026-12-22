@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
+import { AuthImage } from './AuthImage.tsx';
 import type { PaymentApprovalRequest } from '../types/bot.ts';
 
 interface ApprovalsViewProps {
@@ -213,7 +214,7 @@ export function ApprovalsView({
                       className="group relative w-full sm:w-52 h-56 shrink-0 rounded-xl border border-slate-200 overflow-hidden bg-slate-950/95 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0284C7]"
                       title="Tap to zoom full payment screenshot"
                     >
-                      <img
+                      <AuthImage
                         src={req.screenshotUrl}
                         alt={`Payment screenshot from ${req.customerName}`}
                         referrerPolicy="no-referrer"
@@ -380,7 +381,7 @@ export function ApprovalsView({
               Close
             </button>
           </div>
-          <img
+          <AuthImage
             src={zoomedShot.url}
             alt={zoomedShot.title}
             referrerPolicy="no-referrer"

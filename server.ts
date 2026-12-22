@@ -4,6 +4,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import {
+  checkLoginRateLimit,
+  claimInitialAdminPassword,
+  clearLoginFailures,
+  extractBearerToken,
+  getAuthSourceMode,
+  getClientIp,
+  isAdminSetupNeeded,
+  issueAdminSessionToken,
+  recordLoginFailure,
+  requireAdminAuth,
+  revokeAdminSessionToken,
+  verifyAdminSessionToken,
+  verifyOwnerPassword,
+} from './server/adminAuth.ts';
+import {
   analyzeChatVideoTraining,
   analyzeOwnerModificationCommand,
   analyzeOwnerVoiceTraining,
@@ -210,8 +225,39 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '28mb' }));
 
+  function isAllowedOrigin(origin: string, req: express.Request): boolean {
+    if (!origin) return false;
+    // HopWeb local Android WebView HTML sends Origin: null when making Bearer-authenticated calls
+    if (origin === 'null') return true;
+    const host = (req.get('x-forwarded-host') || req.get('host') || '').trim().toLowerCase();
+    const appUrl = (process.env.APP_URL || '').trim();
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      if (host && parsed.host.toLowerCase() === host) return true;
+      if (appUrl && parsed.origin.toLowerCase() === new URL(appUrl).origin.toLowerCase()) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isProtectedApi = req.path.startsWith('/api/bot') || req.path.startsWith('/api/auth');
+    if (isProtectedApi) {
+      if (origin && isAllowedOrigin(origin, req)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } else if (origin && isAllowedOrigin(origin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
     if (req.method === 'OPTIONS') {
@@ -224,6 +270,86 @@ async function startServer() {
       setDetectedPublicBaseUrl(`https://${host}`);
     }
     next();
+  });
+
+  // Owner Authentication Lifecycle Routes (brute-force protected)
+  app.get('/api/auth/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = extractBearerToken(req);
+    const verified = token ? verifyAdminSessionToken(token) : { valid: false };
+    res.json({
+      authenticated: verified.valid,
+      needsSetup: isAdminSetupNeeded(),
+      authMode: getAuthSourceMode(),
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = getClientIp(req);
+    const limit = checkLoginRateLimit(ip);
+    if (limit.blocked) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Too many attempts. Try again in ${Math.ceil(limit.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const claimed = claimInitialAdminPassword(password);
+    if (!claimed.ok) {
+      if (claimed.status === 403) recordLoginFailure(ip);
+      res.status(claimed.status).json({ error: claimed.error });
+      return;
+    }
+    clearLoginFailures(ip);
+    const session = issueAdminSessionToken();
+    res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = getClientIp(req);
+    const limit = checkLoginRateLimit(ip);
+    if (limit.blocked) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Too many wrong password attempts. Locked for ${Math.ceil(limit.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+    if (isAdminSetupNeeded()) {
+      res.status(409).json({
+        error: 'Owner password is not set yet. Please complete first-time setup.',
+        needsSetup: true,
+      });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!verifyOwnerPassword(password)) {
+      const fail = recordLoginFailure(ip);
+      if (fail.locked) {
+        res.setHeader('Retry-After', String(fail.retryAfterSec));
+        res.status(429).json({
+          error: '5 wrong attempts — login locked for 15 minutes.',
+        });
+        return;
+      }
+      res.status(401).json({
+        error: `Galat password! ${fail.attemptsLeft} attempt(s) left before 15-min lock.`,
+      });
+      return;
+    }
+    clearLoginFailures(ip);
+    const session = issueAdminSessionToken();
+    res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = extractBearerToken(req);
+    if (token) revokeAdminSessionToken(token);
+    res.json({ ok: true });
   });
 
   app.get('/admin', (req, res) => {
@@ -242,8 +368,16 @@ async function startServer() {
       uptimeSeconds: Math.round((Date.now() - SERVER_BOOT_TIME) / 1000),
       connected: status.connected,
       webhookEnabled: status.webhookEnabled,
-      leadsCount: getRuntimeLeads().length,
     });
+  });
+
+  // Require valid Owner Bearer session on EVERY /api/bot/* route except public QR image GET /api/bot/scanner
+  app.use('/api/bot', (req, res, next) => {
+    if (req.method === 'GET' && req.path === '/scanner') {
+      next();
+      return;
+    }
+    requireAdminAuth(req, res, next);
   });
 
   // Universal UPI App Chooser redirect page for Telegram "Pay Now" button

@@ -10,6 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { authFetch } from '../lib/adminAuth.ts';
 import type { BroadcastAudience, BroadcastLog, CustomerLead } from '../types/bot.ts';
 
 interface BroadcastViewProps {
@@ -47,7 +48,7 @@ export function BroadcastView({ leads, ownerChatConfigured, onNotify }: Broadcas
   const fetchHistory = useCallback(async () => {
     setLoadingHistory(true);
     try {
-      const res = await fetch('/api/bot/broadcasts');
+      const res = await authFetch('/api/bot/broadcasts');
       if (res.ok) {
         const data = (await res.json()) as { broadcasts?: BroadcastLog[] };
         if (Array.isArray(data.broadcasts)) setHistory(data.broadcasts);
@@ -113,7 +114,7 @@ export function BroadcastView({ leads, ownerChatConfigured, onNotify }: Broadcas
 
     setSendingMode(testOnly ? 'test' : 'live');
     try {
-      const res = await fetch('/api/bot/broadcast', {
+      const res = await authFetch('/api/bot/broadcast', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

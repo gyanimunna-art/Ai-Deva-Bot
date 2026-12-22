@@ -10,6 +10,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { authFetch } from '../lib/adminAuth.ts';
 import { generateAdminPanelHtml, generateHopWebLauncherHtml } from '../lib/adminHtmlGenerator.ts';
 import { generateNodeBotCode, generatePythonBotCode } from '../lib/codeGenerator.ts';
 import type { BotConfigPayload, LiveBotStatus } from '../types/bot.ts';
@@ -91,7 +92,7 @@ export function DeployCodeView({
     setWebhookBusy(true);
     setWebhookError(null);
     try {
-      const res = await fetch('/api/bot/webhook/enable', {
+      const res = await authFetch('/api/bot/webhook/enable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseUrl: targetUrl }),
@@ -114,7 +115,7 @@ export function DeployCodeView({
     setWebhookBusy(true);
     setWebhookError(null);
     try {
-      const res = await fetch('/api/bot/webhook/disable', { method: 'POST' });
+      const res = await authFetch('/api/bot/webhook/disable', { method: 'POST' });
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Webhook disable failed.');

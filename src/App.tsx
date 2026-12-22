@@ -27,6 +27,7 @@ import { PricingView } from './components/PricingView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
 import { TrainingView } from './components/TrainingView.tsx';
 import { DEFAULT_BOT_CONFIG } from './data/defaultBotConfig.ts';
+import { authFetch } from './lib/adminAuth.ts';
 import {
   auth,
   loadOwnerBotWorkspace,
@@ -244,7 +245,7 @@ function StudioWorkspace() {
 
   const fetchServerStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/bot/status');
+      const res = await authFetch('/api/bot/status');
       if (res.ok) {
         setBotStatus((await res.json()) as LiveBotStatus);
       }
@@ -256,7 +257,7 @@ function StudioWorkspace() {
   const fetchRuntimeLeads = useCallback(async () => {
     setLeadsLoading(true);
     try {
-      const res = await fetch('/api/bot/leads');
+      const res = await authFetch('/api/bot/leads');
       if (res.ok) {
         const data = (await res.json()) as { leads?: CustomerLead[] };
         if (Array.isArray(data.leads)) {
@@ -284,7 +285,7 @@ function StudioWorkspace() {
   const fetchPayments = useCallback(async () => {
     setPaymentsLoading(true);
     try {
-      const res = await fetch('/api/bot/payments');
+      const res = await authFetch('/api/bot/payments');
       if (res.ok) {
         const data = (await res.json()) as { payments?: PaymentApprovalRequest[] };
         if (Array.isArray(data.payments)) {
@@ -299,7 +300,7 @@ function StudioWorkspace() {
   useEffect(() => {
     const boot = async () => {
       try {
-        const initialStatusRes = await fetch('/api/bot/status').catch(() => null);
+        const initialStatusRes = await authFetch('/api/bot/status').catch(() => null);
         const initialStatus = initialStatusRes?.ok
           ? ((await initialStatusRes.json()) as LiveBotStatus)
           : null;
@@ -307,7 +308,7 @@ function StudioWorkspace() {
         if (initialStatus && !initialStatus.syncedAt && !initialStatus.hasCustomScanner) {
           const snap = loadStudioSnapshot();
           if (snap?.config?.profile) {
-            const restoreRes = await fetch('/api/bot/restore', {
+            const restoreRes = await authFetch('/api/bot/restore', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -324,10 +325,10 @@ function StudioWorkspace() {
         }
 
         const [cfgRes, statusRes, logsRes, behaviorRes] = await Promise.all([
-          fetch('/api/bot/config'),
-          fetch('/api/bot/status'),
-          fetch('/api/bot/training-logs'),
-          fetch('/api/bot/behavior'),
+          authFetch('/api/bot/config'),
+          authFetch('/api/bot/status'),
+          authFetch('/api/bot/training-logs'),
+          authFetch('/api/bot/behavior'),
         ]);
 
         let latestCfg: BotConfigPayload | null = null;
@@ -366,7 +367,7 @@ function StudioWorkspace() {
         if (latestCfg && latestStatus?.syncedAt) {
           const existingSnap = loadStudioSnapshot();
           if (latestStatus.hasCustomScanner && !existingSnap?.customScannerDataUrl) {
-            void fetch('/api/bot/backup')
+            void authFetch('/api/bot/backup')
               .then(async (r) => (r.ok ? ((await r.json()) as { customScannerDataUrl?: string }) : null))
               .then(async (bk) => {
                 const compact = bk?.customScannerDataUrl
@@ -397,14 +398,14 @@ function StudioWorkspace() {
           if (workspace.config) {
             setConfig(workspace.config);
             setHasUnsavedChanges(false);
-            await fetch('/api/bot/config', {
+            await authFetch('/api/bot/config', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(workspace.config),
             });
           } else {
             // Ensure botProfiles/{uid} exists on first sign-in so Telegram leads & settings sync to cloud immediately
-            const cfgRes = await fetch('/api/bot/config');
+            const cfgRes = await authFetch('/api/bot/config');
             if (cfgRes.ok) {
               const serverCfg = (await cfgRes.json()) as BotConfigPayload;
               if (serverCfg?.profile) {
@@ -416,7 +417,7 @@ function StudioWorkspace() {
           if (workspace.behaviorRules) {
             const mergedRules = { ...DEFAULT_BEHAVIOR_RULES, ...workspace.behaviorRules };
             setBehaviorRules(mergedRules);
-            await fetch('/api/bot/behavior', {
+            await authFetch('/api/bot/behavior', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(mergedRules),
@@ -424,7 +425,7 @@ function StudioWorkspace() {
           }
 
           if (workspace.customScannerDataUrl) {
-            await fetch('/api/bot/scanner', {
+            await authFetch('/api/bot/scanner', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ dataUrl: workspace.customScannerDataUrl }),
@@ -434,7 +435,7 @@ function StudioWorkspace() {
             // Save initial behavior rules + any active custom scanner into cloud settings/default
             let currentScanner = '';
             try {
-              const bkRes = await fetch('/api/bot/backup');
+              const bkRes = await authFetch('/api/bot/backup');
               if (bkRes.ok) {
                 const bkData = (await bkRes.json()) as { customScannerDataUrl?: string };
                 if (bkData.customScannerDataUrl) {
@@ -464,7 +465,7 @@ function StudioWorkspace() {
               );
             }
             // Restore cloud leads back into server runtime (so container restarts never lose leads or broadcast recipients)
-            await fetch('/api/bot/leads/hydrate', {
+            await authFetch('/api/bot/leads/hydrate', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ leads: workspace.leads }),
@@ -511,7 +512,7 @@ function StudioWorkspace() {
     async (targetConfig: BotConfigPayload, successMessage?: string) => {
       setSyncing(true);
       try {
-        const serverRes = await fetch('/api/bot/config', {
+        const serverRes = await authFetch('/api/bot/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(targetConfig),
@@ -565,7 +566,7 @@ function StudioWorkspace() {
 
   async function handleUpdateBehaviorRules(patch: Partial<BotBehaviorRules>) {
     try {
-      const res = await fetch('/api/bot/behavior', {
+      const res = await authFetch('/api/bot/behavior', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -639,7 +640,7 @@ function StudioWorkspace() {
   }
 
   async function handleUploadScanner(dataUrl: string) {
-    const res = await fetch('/api/bot/scanner', {
+    const res = await authFetch('/api/bot/scanner', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dataUrl }),
@@ -662,7 +663,7 @@ function StudioWorkspace() {
   }
 
   async function handleResetScanner() {
-    await fetch('/api/bot/scanner', { method: 'DELETE' });
+    await authFetch('/api/bot/scanner', { method: 'DELETE' });
     saveStudioSnapshot(config, behaviorRulesRef.current, '');
     if (userRef.current) {
       void saveOwnerBotSettings(userRef.current.uid, behaviorRulesRef.current, '').catch(() => {});
@@ -752,7 +753,7 @@ function StudioWorkspace() {
     requestId: string,
     decision: 'approved' | 'rejected',
   ): Promise<{ deliveryTurn?: ChatTurn } | void> {
-    const res = await fetch(`/api/bot/payments/${encodeURIComponent(requestId)}/review`, {
+    const res = await authFetch(`/api/bot/payments/${encodeURIComponent(requestId)}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision }),
@@ -784,7 +785,7 @@ function StudioWorkspace() {
 
   async function handleClearPaymentHistory() {
     try {
-      const res = await fetch('/api/bot/payments/clear-history', { method: 'POST' });
+      const res = await authFetch('/api/bot/payments/clear-history', { method: 'POST' });
       const data = (await res.json()) as {
         ok?: boolean;
         removedCount?: number;
@@ -814,7 +815,7 @@ function StudioWorkspace() {
         l.id === leadId ? { ...l, status, updatedAt: new Date().toISOString() } : l,
       ),
     );
-    await fetch(`/api/bot/leads/${encodeURIComponent(leadId)}`, {
+    await authFetch(`/api/bot/leads/${encodeURIComponent(leadId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
