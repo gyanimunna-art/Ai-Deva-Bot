@@ -777,6 +777,16 @@ const KNOWN_PLATFORM_APPS: Array<{ pattern: RegExp; label: string }> = [
   { pattern: /\bjeetwin\b/i, label: 'JeetWin' },
   { pattern: /\bcricbaba\b/i, label: 'Cricbaba' },
   { pattern: /\bbaji(?:\s*live)?\b/i, label: 'Baji' },
+  { pattern: /\bdhani\s*win\b/i, label: 'Dhani Win' },
+  { pattern: /\b51\s*game\b/i, label: '51 Game' },
+  { pattern: /\braja\s*luck\b/i, label: 'Raja Luck' },
+  { pattern: /\bkwg(?:\s*game)?\b/i, label: 'KWG Game' },
+  { pattern: /\bbharat\s*club\b/i, label: 'Bharat Club' },
+  { pattern: /\bin\s*999\b/i, label: 'IN999' },
+  { pattern: /\bdm\s*win\b/i, label: 'DM Win' },
+  { pattern: /\bpak\s*game\b/i, label: 'Pak Game' },
+  { pattern: /\b6\s*club\b/i, label: '6 Club' },
+  { pattern: /\byaari\s*win\b/i, label: 'Yaari Win' },
 ];
 
 function sanitizeProofUrl(raw: unknown): string {
@@ -844,6 +854,38 @@ export function findMentionedPlatforms(text: string): string[] {
   return hits;
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const prev = new Array<number>(n + 1);
+  const curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j += 1) prev[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= n; j += 1) prev[j] = curr[j];
+  }
+  return prev[n];
+}
+
+function isFuzzyGameTokenMatch(candidate: string, target: string): boolean {
+  if (!candidate || !target) return false;
+  if (candidate === target) return true;
+  // Require same first letter & reasonable length delta to avoid false matches
+  if (candidate[0] !== target[0]) return false;
+  const maxLen = Math.max(candidate.length, target.length);
+  if (maxLen < 4) return false;
+  const diff = Math.abs(candidate.length - target.length);
+  const maxAllowedDist = maxLen <= 4 ? 1 : maxLen <= 8 ? 2 : 3;
+  if (diff > maxAllowedDist) return false;
+  return levenshteinDistance(candidate, target) <= maxAllowedDist;
+}
+
 function findMatchedProofLinksInText(
   text: string,
   links: GameProofLink[] = gameProofLinks,
@@ -869,7 +911,38 @@ function findMatchedProofLinksInText(
     consumedSpans.push([start, end]);
     matched.push(link);
   }
-  return matched;
+  if (matched.length > 0) return matched;
+
+  // Fuzzy typo fallback (e.g., "avetor"/"avietor" -> "Aviator", "chiken road" -> "Chicken Road")
+  const textTokens = normalizedText.split(' ').filter(Boolean);
+  const fuzzyMatched: GameProofLink[] = [];
+  const fuzzyIds = new Set<string>();
+  for (const link of activeLinks) {
+    const key = normalizeGameKey(link.gameName);
+    const keyTokens = key.split(' ').filter(Boolean);
+    if (keyTokens.length === 0 || keyTokens.length > textTokens.length) continue;
+    for (let i = 0; i <= textTokens.length - keyTokens.length; i += 1) {
+      const slice = textTokens.slice(i, i + keyTokens.length).join(' ');
+      if (isFuzzyGameTokenMatch(slice, key)) {
+        if (!fuzzyIds.has(link.id)) {
+          fuzzyIds.add(link.id);
+          fuzzyMatched.push(link);
+        }
+        break;
+      }
+    }
+  }
+  return fuzzyMatched;
+}
+
+function extractGuessedPlatformLabel(raw: string): string {
+  const known = findMentionedPlatforms(raw);
+  if (known.length > 0) return known[0];
+  const winMatch = /\b([a-z0-9]{2,14}\s*(?:win|club|game|games|bet|lotto|lottery|play|casino))\b/i.exec(raw);
+  if (winMatch?.[1]) {
+    return winMatch[1].replace(/\s+/g, ' ').trim();
+  }
+  return '';
 }
 
 export function isProofRequestMessage(text: string): boolean {
@@ -993,14 +1066,14 @@ export function tryResolveGameProofLinkRequest(params: {
     };
   }
 
-  // Customer mentioned an APPLICATION / PLATFORM ONLY (e.g., "1win", "stake", "daman") without exact game name!
+  // Customer mentioned an APPLICATION / PLATFORM ONLY (e.g., "BDG Win", "Dhani Win", "1win") without exact game name!
   if (msgPlatforms.length > 0) {
     setAwaitingProofState(leadId);
     const appLabel = msgPlatforms[0];
     return {
       handled: true,
       action: 'clarify_app_vs_game',
-      reply: `Bhai ${appLabel} ek application hai. Tum mujhe exact game ka naam batao jo game tum khelte ho, tabhi main aapko sahi game ka proof link bhej paunga.`,
+      reply: `Haan bhai, ${appLabel} ek app/website hai aur isme bahut saare games hote hain. Aap iske andar kaun sa game khelte ho? Exact game ka naam batao, main proof link bhej dunga!`,
     };
   }
 
@@ -1050,7 +1123,7 @@ export function tryResolveGameProofLinkRequest(params: {
       return {
         handled: true,
         action: 'clarify_app_vs_game',
-        reply: `Bhai ${appLabel} ek application hai. Tum mujhe exact game ka naam batao jo game tum khelte ho, tabhi main aapko sahi game ka proof link bhej paunga.`,
+        reply: `Haan bhai, ${appLabel} ek app/website hai aur isme bahut saare games hote hain. Aap iske andar kaun sa game khelte ho? Exact game ka naam batao, main proof link bhej dunga!`,
       };
     }
 
@@ -1064,15 +1137,25 @@ export function tryResolveGameProofLinkRequest(params: {
     };
   }
 
-  // Customer is in awaitingGameForProof mode and sent a short custom game name not found in admin proof links
+  // Customer is in awaitingGameForProof mode and replied with an app name or unclear short text:
+  // KEEP awaiting proof mode alive until they name the exact game OR switch topic!
   const wordCount = cleanMsg.split(/\s+/).filter(Boolean).length;
-  if (awaitingGame && wordCount <= 5) {
-    clearAwaitingProofState(leadId);
-    const ownerHandle = formatOwnerContactHandle(cfg);
+  if (awaitingGame && wordCount <= 6) {
+    const guessedApp = extractGuessedPlatformLabel(cleanMsg);
+    if (guessedApp) {
+      setAwaitingProofState(leadId);
+      return {
+        handled: true,
+        action: 'clarify_app_vs_game',
+        reply: `Haan bhai, ${guessedApp} ek app/website hai aur isme bahut saare games hote hain. Aap iske andar kaun sa game khelte ho? Exact game ka naam batao, main proof link bhej dunga!`,
+      };
+    }
+    setAwaitingProofState(leadId);
     return {
       handled: true,
-      action: 'proof_not_available',
-      reply: `Bhai abhi is game ka proof link yahan available nahi hai. Agar aap kisi specific app (jaise application ka naam) bol rahe ho to exact game ka naam batao, warna proof ke liye owner (${ownerHandle}) se contact kar lo.`,
+      action: 'ask_game_name',
+      reply:
+        'Bhai uske andar bahut saare games hain. Exact game ka naam batao (jaise kaun sa game khelte ho), tabhi sahi proof link bhej paunga!',
     };
   }
 
@@ -4026,19 +4109,8 @@ export function tryResolveInstantCustomerReply(params: {
         (p.priceInr > 0 && new RegExp(`\\b${p.priceInr}\\b`).test(raw))
       );
     });
-    const planLabel = matchedPlan ? `${matchedPlan.title} (${formatInr(matchedPlan.priceInr)})` : '';
-    const amountLine = matchedPlan
-      ? `Exact Amount: ${formatInr(matchedPlan.priceInr)}`
-      : `Allowed Amounts: ₹499, ₹500, ₹899 ya ₹900`;
-    const reply = [
-      planLabel
-        ? `Ye raha bhai ${planLabel} ka payment QR scanner!`
-        : 'Ye raha bhai payment QR scanner!',
-      `UPI ID: ${getEffectiveUpiId(cfg)}`,
-      amountLine,
-      '',
-      '• "PAY NOW" dabayein (PhonePe/GPay/Paytm khul jayega) YA "Copy UPI" dabayein (bina browser ke direct UPI copy!).\n• Apne UPI app me khud amount daalkar pay karein (koi note nahi lagana), phir payment screenshot + 12-digit UTR yahin bhej dein.',
-    ].join('\n');
+    const cleanUpi = getEffectiveUpiId(cfg).replace(/\s+/g, '');
+    const reply = `UPI ID: ${cleanUpi}\n\nPayment karke screenshot + 12-digit UTR bhej dein.`;
     return {
       handled: true,
       kind: 'qr',
@@ -6189,6 +6261,16 @@ async function sendTelegramScannerPhoto(
   const activeUpi = getEffectiveUpiId(activeConfig).replace(/\s+/g, '');
   const hasValidUpi = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(activeUpi);
   const hasPayUrl = Boolean(payButton && /^https?:\/\//i.test(payButton.url));
+  const escTgHtml = (v: string) =>
+    String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  // Minimal, premium QR caption: bold label + distinct monospace copyable UPI ID, zero clutter!
+  const cleanCaptionHtml = hasValidUpi
+    ? `<b>UPI ID:</b> <code>${escTgHtml(activeUpi)}</code>\n\nPayment karke screenshot + 12-digit UTR bhej dein.`
+    : `${escTgHtml(caption.slice(0, 220))}`;
+  const cleanCaptionPlain = hasValidUpi
+    ? `UPI ID: ${activeUpi}\n\nPayment karke screenshot + 12-digit UTR bhej dein.`
+    : caption.slice(0, 220);
 
   const styledRows: Array<Array<Record<string, unknown>>> = [];
   if (hasPayUrl && payButton) {
@@ -6203,7 +6285,7 @@ async function sendTelegramScannerPhoto(
   if (hasValidUpi) {
     styledRows.push([
       {
-        text: `Copy UPI: ${activeUpi}`,
+        text: 'Copy UPI ID',
         copy_text: { text: activeUpi },
         style: 'primary',
       },
@@ -6226,26 +6308,23 @@ async function sendTelegramScannerPhoto(
         'sendMessage',
         {
           chat_id: chatId,
-          text: `${caption}\n\nUPI ID: ${activeUpi || getEffectiveUpiId(activeConfig)}`,
+          text: cleanCaptionHtml,
+          parse_mode: 'HTML',
           ...(markup ? { reply_markup: markup } : {}),
         },
         20000,
       );
     } catch {
-      if (!usePlain && plainMarkupObj) {
-        await callTelegramApi(
-          token,
-          'sendMessage',
-          {
-            chat_id: chatId,
-            text: `${caption}\n\nUPI ID: ${activeUpi || getEffectiveUpiId(activeConfig)}`,
-            reply_markup: plainMarkupObj,
-          },
-          20000,
-        );
-      } else {
-        throw new Error('Could not send QR payment message.');
-      }
+      await callTelegramApi(
+        token,
+        'sendMessage',
+        {
+          chat_id: chatId,
+          text: cleanCaptionPlain,
+          ...(plainMarkupObj ? { reply_markup: plainMarkupObj } : {}),
+        },
+        20000,
+      );
     }
   };
 
@@ -6258,7 +6337,8 @@ async function sendTelegramScannerPhoto(
         {
           chat_id: chatId,
           photo: cachedScannerTelegramFileId,
-          caption: caption.slice(0, 1000),
+          caption: cleanCaptionHtml,
+          parse_mode: 'HTML',
           ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
         },
         15000,
@@ -6274,7 +6354,7 @@ async function sendTelegramScannerPhoto(
             {
               chat_id: chatId,
               photo: cachedScannerTelegramFileId,
-              caption: caption.slice(0, 1000),
+              caption: cleanCaptionPlain,
               reply_markup: plainMarkupObj,
             },
             15000,
@@ -6295,10 +6375,14 @@ async function sendTelegramScannerPhoto(
     return;
   }
 
-  const uploadPhoto = async (markup: { inline_keyboard: Array<Array<Record<string, unknown>>> } | undefined) => {
+  const uploadPhoto = async (
+    markup: { inline_keyboard: Array<Array<Record<string, unknown>>> } | undefined,
+    useHtml: boolean,
+  ) => {
     const form = new FormData();
     form.append('chat_id', String(chatId));
-    form.append('caption', caption.slice(0, 1000));
+    form.append('caption', useHtml ? cleanCaptionHtml : cleanCaptionPlain);
+    if (useHtml) form.append('parse_mode', 'HTML');
     if (markup) {
       form.append('reply_markup', JSON.stringify(markup));
     }
@@ -6313,9 +6397,9 @@ async function sendTelegramScannerPhoto(
   };
 
   try {
-    let res = await uploadPhoto(replyMarkupObj);
+    let res = await uploadPhoto(replyMarkupObj, true);
     if (!res.ok && plainMarkupObj && replyMarkupObj !== plainMarkupObj) {
-      res = await uploadPhoto(plainMarkupObj);
+      res = await uploadPhoto(plainMarkupObj, false);
     }
     if (!res.ok) {
       await fallbackSendText();

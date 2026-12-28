@@ -467,10 +467,11 @@ async function startServer() {
   </div>
   <script>
     (function autoOpenUpi() {
-      if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')) {
-        setTimeout(function() {
-          try { window.location.href = ${JSON.stringify(upiUrl)}; } catch (e) {}
-        }, 120);
+      var ua = navigator.userAgent || '';
+      if (/Android/i.test(ua)) {
+        try { window.location.href = ${JSON.stringify(androidIntentUrl)}; } catch (e) {}
+      } else if (/iPhone|iPad|iPod/i.test(ua)) {
+        try { window.location.href = ${JSON.stringify(upiUrl)}; } catch (e) {}
       }
     })();
     function copyUpi() {
