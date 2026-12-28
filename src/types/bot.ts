@@ -281,6 +281,9 @@ export interface LiveBotStatus {
   webhookUrl?: string | null;
   lastPollAt?: string | null;
   remotePersistenceEnabled?: boolean;
+  lastCloudSaveAt?: string | null;
+  lastCloudSaveError?: string | null;
+  persistentDiskConfigured?: boolean;
   geminiKeyCount?: number;
   geminiActiveKeysCount?: number;
   geminiKeyVarNames?: string[];

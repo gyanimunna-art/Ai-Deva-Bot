@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   getAdminCredentialSnapshot,
   hydrateAdminCredentialFromRemote,
+  isPersistentDiskConfigured,
   setAdminCredentialChangeHook,
 } from './adminAuth.ts';
 import { DEFAULT_BOT_CONFIG } from '../src/data/defaultBotConfig.ts';
@@ -31,7 +32,14 @@ import type {
   TrainingSessionLog,
 } from '../src/types/bot.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.bot-runtime');
+const CONFIGURED_DISK_DIR = (
+  process.env.BOT_DATA_DIR ||
+  process.env.RENDER_DISK_PATH ||
+  ''
+).trim();
+const DATA_DIR = CONFIGURED_DISK_DIR
+  ? path.resolve(CONFIGURED_DISK_DIR, 'bot-runtime')
+  : path.resolve(process.cwd(), '.bot-runtime');
 const SCREENSHOTS_DIR = path.join(DATA_DIR, 'screenshots');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const LEADS_FILE = path.join(DATA_DIR, 'leads.json');
@@ -165,12 +173,12 @@ function loadRuntimeState() {
     }
     if (fs.existsSync(LEADS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(LEADS_FILE, 'utf-8')) as CustomerLead[];
-      if (Array.isArray(parsed)) activeLeads = parsed.slice(0, 100);
+      if (Array.isArray(parsed)) activeLeads = parsed.slice(0, 1000);
     }
     if (fs.existsSync(PAYMENTS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(PAYMENTS_FILE, 'utf-8')) as PaymentApprovalRequest[];
       if (Array.isArray(parsed)) {
-        paymentRequests = parsed.slice(0, 100).map((r) => ({
+        paymentRequests = parsed.slice(0, 1000).map((r) => ({
           ...r,
           utrNumber: typeof r.utrNumber === 'string' ? r.utrNumber : '',
         }));
@@ -290,13 +298,31 @@ function loadRuntimeState() {
 }
 
 const REMOTE_STATE_KEY = 'predictorbot:state:v1';
+const REMOTE_KEYS = {
+  auth: 'predictorbot:v1:auth',
+  config: 'predictorbot:v1:config',
+  leads: 'predictorbot:v1:leads',
+  payments: 'predictorbot:v1:payments',
+  ops: 'predictorbot:v1:ops',
+  scanner: 'predictorbot:v1:scanner',
+} as const;
+
 let remoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let hydratingFromRemote = false;
+let lastCloudSaveAt: string | null = null;
+let lastCloudSaveError: string | null = null;
 
 export function isRemotePersistenceEnabled(): boolean {
   return Boolean(
     process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
   );
+}
+
+function getUpstashCreds(): { baseUrl: string; token: string } | null {
+  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!baseUrl || !token) return null;
+  return { baseUrl, token };
 }
 
 function getCustomScannerBackupPayload(): { dataUrl: string; mimeType: string } | null {
@@ -318,21 +344,31 @@ export function getCustomScannerDataUrl(): string {
   return getCustomScannerBackupPayload()?.dataUrl ?? '';
 }
 
-function buildRemoteStateSnapshot() {
+function compactLeadsForCloud(list: CustomerLead[]): CustomerLead[] {
+  return list.slice(0, 1000).map((l) => ({
+    ...l,
+    transcript: Array.isArray(l.transcript) ? l.transcript.slice(-16) : [],
+  }));
+}
+
+function buildRemoteConfigPayload() {
   return {
-    version: 1,
+    version: 2,
     savedAt: new Date().toISOString(),
     lastSyncedAt,
     config: activeConfig,
     behaviorRules,
-    customScanner: getCustomScannerBackupPayload(),
-    trainingLogs: trainingLogs.slice(0, 50),
-    leads: activeLeads.slice(0, 100),
-    payments: paymentRequests.slice(0, 100),
-    broadcasts: broadcastLogs.slice(0, 50),
+    gameProofLinks,
+    offerCodes,
     webhookMeta,
     supportAdminMeta,
-    gameProofLinks,
+  };
+}
+
+function buildRemoteOpsPayload() {
+  return {
+    trainingLogs: trainingLogs.slice(0, 50),
+    broadcasts: broadcastLogs.slice(0, 50),
     awaitingGameForProofByLead,
     awaitingUtrByLead,
     fraudRegistry,
@@ -340,33 +376,94 @@ function buildRemoteStateSnapshot() {
       buckets: dailyAnalyticsByDate,
       lastDailyReportSentDate,
     },
-    offerCodes,
     pendingProofFollowUps,
-    adminCredential: getAdminCredentialSnapshot(),
   };
 }
 
-async function pushRemoteStateToUpstash(): Promise<void> {
-  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
-  if (!baseUrl || !token) return;
-  try {
-    const payload = JSON.stringify(buildRemoteStateSnapshot());
-    await fetchWithTimeout(
-      `${baseUrl}/set/${encodeURIComponent(REMOTE_STATE_KEY)}`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'text/plain; charset=utf-8',
-        },
-        body: payload,
+async function upstashSetJson(
+  creds: { baseUrl: string; token: string },
+  key: string,
+  value: unknown,
+): Promise<void> {
+  const payload = JSON.stringify(value);
+  const res = await fetchWithTimeout(
+    `${creds.baseUrl}/set/${encodeURIComponent(key)}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        'Content-Type': 'text/plain; charset=utf-8',
       },
-      8000,
-    );
-  } catch (err) {
-    console.warn('Remote state sync skipped:', err instanceof Error ? err.message : String(err));
+      body: payload,
+    },
+    12000,
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Upstash SET ${key} failed (${res.status}): ${errText.slice(0, 120)}`);
   }
+}
+
+async function upstashGetJson<T>(
+  creds: { baseUrl: string; token: string },
+  key: string,
+): Promise<T | null> {
+  const res = await fetchWithTimeout(
+    `${creds.baseUrl}/get/${encodeURIComponent(key)}`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${creds.token}` },
+    },
+    10000,
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as { result?: string | null };
+  if (!json.result || typeof json.result !== 'string') return null;
+  return JSON.parse(json.result) as T;
+}
+
+async function pushRemoteStateToUpstash(): Promise<void> {
+  const creds = getUpstashCreds();
+  if (!creds) return;
+  const authSnap = getAdminCredentialSnapshot();
+  const scannerSnap = getCustomScannerBackupPayload();
+  const tasks: Array<{ name: string; run: () => Promise<void> }> = [
+    { name: 'config', run: () => upstashSetJson(creds, REMOTE_KEYS.config, buildRemoteConfigPayload()) },
+    { name: 'leads', run: () => upstashSetJson(creds, REMOTE_KEYS.leads, compactLeadsForCloud(activeLeads)) },
+    { name: 'payments', run: () => upstashSetJson(creds, REMOTE_KEYS.payments, paymentRequests.slice(0, 1000)) },
+    { name: 'ops', run: () => upstashSetJson(creds, REMOTE_KEYS.ops, buildRemoteOpsPayload()) },
+  ];
+  if (authSnap) {
+    tasks.push({ name: 'auth', run: () => upstashSetJson(creds, REMOTE_KEYS.auth, authSnap) });
+  }
+  if (scannerSnap?.dataUrl && scannerSnap.dataUrl.length <= 900_000) {
+    tasks.push({ name: 'scanner', run: () => upstashSetJson(creds, REMOTE_KEYS.scanner, scannerSnap) });
+  }
+
+  const results = await Promise.allSettled(tasks.map((t) => t.run()));
+  const errors: string[] = [];
+  results.forEach((r, idx) => {
+    if (r.status === 'rejected') {
+      const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+      errors.push(`${tasks[idx].name}: ${msg}`);
+    }
+  });
+  if (errors.length > 0) {
+    lastCloudSaveError = errors[0].slice(0, 200);
+    console.warn('Remote state sync partial failure:', errors.join(' | '));
+  } else {
+    lastCloudSaveAt = new Date().toISOString();
+    lastCloudSaveError = null;
+  }
+}
+
+export async function flushRemoteStateNow(): Promise<void> {
+  if (remoteSaveTimer) {
+    clearTimeout(remoteSaveTimer);
+    remoteSaveTimer = null;
+  }
+  if (!isRemotePersistenceEnabled()) return;
+  await pushRemoteStateToUpstash();
 }
 
 function scheduleRemoteStateSave() {
@@ -375,68 +472,51 @@ function scheduleRemoteStateSave() {
   remoteSaveTimer = setTimeout(() => {
     remoteSaveTimer = null;
     void pushRemoteStateToUpstash();
-  }, 450);
+  }, 350);
 }
 
 setAdminCredentialChangeHook(() => {
-  scheduleRemoteStateSave();
+  void flushRemoteStateNow();
 });
 
 export async function hydrateServerStateFromRemote(): Promise<boolean> {
-  const baseUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '');
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
-  if (!baseUrl || !token) return false;
+  const creds = getUpstashCreds();
+  if (!creds) return false;
   try {
-    const res = await fetchWithTimeout(
-      `${baseUrl}/get/${encodeURIComponent(REMOTE_STATE_KEY)}`,
-      {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-      },
-      8000,
-    );
-    if (!res.ok) return false;
-    const json = (await res.json()) as { result?: string | null };
-    if (!json.result || typeof json.result !== 'string') return false;
-    const snap = JSON.parse(json.result) as Partial<ReturnType<typeof buildRemoteStateSnapshot>>;
-    if (!snap || typeof snap !== 'object') return false;
+    const [authSnap, cfgSnap, leadsSnap, paysSnap, opsSnap, scannerSnap] = await Promise.all([
+      upstashGetJson<unknown>(creds, REMOTE_KEYS.auth).catch(() => null),
+      upstashGetJson<ReturnType<typeof buildRemoteConfigPayload>>(creds, REMOTE_KEYS.config).catch(() => null),
+      upstashGetJson<CustomerLead[]>(creds, REMOTE_KEYS.leads).catch(() => null),
+      upstashGetJson<PaymentApprovalRequest[]>(creds, REMOTE_KEYS.payments).catch(() => null),
+      upstashGetJson<ReturnType<typeof buildRemoteOpsPayload>>(creds, REMOTE_KEYS.ops).catch(() => null),
+      upstashGetJson<{ dataUrl: string; mimeType: string }>(creds, REMOTE_KEYS.scanner).catch(() => null),
+    ]);
+
+    const hasSplitData = Boolean(authSnap || cfgSnap || leadsSnap || paysSnap || opsSnap || scannerSnap);
+    let legacySnap: Record<string, unknown> | null = null;
+    if (!hasSplitData) {
+      legacySnap = await upstashGetJson<Record<string, unknown>>(creds, REMOTE_STATE_KEY).catch(() => null);
+      if (!legacySnap || typeof legacySnap !== 'object') return false;
+    }
 
     hydratingFromRemote = true;
     try {
-      if (snap.config?.profile && Array.isArray(snap.config.plans) && Array.isArray(snap.config.doubts)) {
-        activeConfig = snap.config;
-        lastSyncedAt = snap.lastSyncedAt || snap.savedAt || new Date().toISOString();
+      const cfgSource = cfgSnap ?? (legacySnap as Partial<ReturnType<typeof buildRemoteConfigPayload>> | null);
+      if (cfgSource?.config?.profile && Array.isArray(cfgSource.config.plans) && Array.isArray(cfgSource.config.doubts)) {
+        activeConfig = cfgSource.config;
+        lastSyncedAt = cfgSource.lastSyncedAt || cfgSource.savedAt || new Date().toISOString();
         persistJson(CONFIG_FILE, activeConfig);
       }
-      if (snap.behaviorRules && typeof snap.behaviorRules === 'object') {
-        behaviorRules = { ...DEFAULT_BEHAVIOR_RULES, ...snap.behaviorRules };
+      if (cfgSource?.behaviorRules && typeof cfgSource.behaviorRules === 'object') {
+        behaviorRules = { ...DEFAULT_BEHAVIOR_RULES, ...cfgSource.behaviorRules };
         persistJson(BEHAVIOR_RULES_FILE, behaviorRules);
       }
-      if (snap.customScanner?.dataUrl) {
-        saveCustomScannerImage(snap.customScanner.dataUrl);
-      }
-      if (Array.isArray(snap.trainingLogs)) {
-        trainingLogs = snap.trainingLogs.slice(0, 50);
-        persistJson(TRAINING_LOGS_FILE, trainingLogs);
-      }
-      if (Array.isArray(snap.leads)) {
-        activeLeads = snap.leads.slice(0, 100);
-        persistJson(LEADS_FILE, activeLeads);
-      }
-      if (Array.isArray(snap.payments)) {
-        paymentRequests = snap.payments.slice(0, 100);
-        persistJson(PAYMENTS_FILE, paymentRequests);
-      }
-      if (Array.isArray(snap.broadcasts)) {
-        broadcastLogs = snap.broadcasts.slice(0, 50);
-        persistJson(BROADCASTS_FILE, broadcastLogs);
-      }
-      if (snap.webhookMeta && typeof snap.webhookMeta.url === 'string') {
-        webhookMeta = { enabled: Boolean(snap.webhookMeta.enabled), url: snap.webhookMeta.url };
+      if (cfgSource?.webhookMeta && typeof cfgSource.webhookMeta.url === 'string') {
+        webhookMeta = { enabled: Boolean(cfgSource.webhookMeta.enabled), url: cfgSource.webhookMeta.url };
         persistJson(WEBHOOK_META_FILE, webhookMeta);
       }
-      if (snap.supportAdminMeta && typeof snap.supportAdminMeta === 'object') {
-        const sm = snap.supportAdminMeta as Partial<SupportAdminMeta>;
+      if (cfgSource?.supportAdminMeta && typeof cfgSource.supportAdminMeta === 'object') {
+        const sm = cfgSource.supportAdminMeta as Partial<SupportAdminMeta>;
         supportAdminMeta = {
           username: typeof sm.username === 'string' ? sm.username : '',
           chatId: typeof sm.chatId === 'number' && Number.isFinite(sm.chatId) ? sm.chatId : null,
@@ -444,28 +524,67 @@ export async function hydrateServerStateFromRemote(): Promise<boolean> {
         };
         persistJson(SUPPORT_ADMIN_FILE, supportAdminMeta);
       }
-      if (Array.isArray(snap.gameProofLinks)) {
-        gameProofLinks = sanitizeGameProofLinks(snap.gameProofLinks);
+      if (Array.isArray(cfgSource?.gameProofLinks)) {
+        gameProofLinks = sanitizeGameProofLinks(cfgSource.gameProofLinks);
         persistJson(PROOF_LINKS_FILE, gameProofLinks);
       }
-      if (snap.awaitingGameForProofByLead && typeof snap.awaitingGameForProofByLead === 'object') {
-        awaitingGameForProofByLead = snap.awaitingGameForProofByLead;
+      if (Array.isArray(cfgSource?.offerCodes)) {
+        offerCodes = sanitizeOfferCodes(cfgSource.offerCodes);
+        persistJson(OFFERS_FILE, offerCodes);
+      }
+
+      const effScanner = scannerSnap ?? (legacySnap?.customScanner as { dataUrl?: string } | null);
+      if (effScanner?.dataUrl) {
+        saveCustomScannerImage(effScanner.dataUrl);
+      }
+
+      const effLeads = Array.isArray(leadsSnap)
+        ? leadsSnap
+        : Array.isArray(legacySnap?.leads)
+          ? (legacySnap.leads as CustomerLead[])
+          : null;
+      if (effLeads) {
+        activeLeads = effLeads.slice(0, 1000);
+        persistJson(LEADS_FILE, activeLeads);
+      }
+
+      const effPayments = Array.isArray(paysSnap)
+        ? paysSnap
+        : Array.isArray(legacySnap?.payments)
+          ? (legacySnap.payments as PaymentApprovalRequest[])
+          : null;
+      if (effPayments) {
+        paymentRequests = effPayments.slice(0, 1000);
+        persistJson(PAYMENTS_FILE, paymentRequests);
+      }
+
+      const effOps = opsSnap ?? (legacySnap as Partial<ReturnType<typeof buildRemoteOpsPayload>> | null);
+      if (Array.isArray(effOps?.trainingLogs)) {
+        trainingLogs = effOps.trainingLogs.slice(0, 50);
+        persistJson(TRAINING_LOGS_FILE, trainingLogs);
+      }
+      if (Array.isArray(effOps?.broadcasts)) {
+        broadcastLogs = effOps.broadcasts.slice(0, 50);
+        persistJson(BROADCASTS_FILE, broadcastLogs);
+      }
+      if (effOps?.awaitingGameForProofByLead && typeof effOps.awaitingGameForProofByLead === 'object') {
+        awaitingGameForProofByLead = effOps.awaitingGameForProofByLead;
         persistJson(AWAITING_PROOF_FILE, awaitingGameForProofByLead);
       }
-      if (snap.awaitingUtrByLead && typeof snap.awaitingUtrByLead === 'object') {
-        awaitingUtrByLead = snap.awaitingUtrByLead;
+      if (effOps?.awaitingUtrByLead && typeof effOps.awaitingUtrByLead === 'object') {
+        awaitingUtrByLead = effOps.awaitingUtrByLead;
         persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
       }
-      if (snap.fraudRegistry && typeof snap.fraudRegistry === 'object') {
-        const fr = snap.fraudRegistry as Partial<FraudLockRegistry>;
+      if (effOps?.fraudRegistry && typeof effOps.fraudRegistry === 'object') {
+        const fr = effOps.fraudRegistry as Partial<FraudLockRegistry>;
         fraudRegistry = {
           utrs: fr.utrs && typeof fr.utrs === 'object' ? fr.utrs : {},
           imageHashes: fr.imageHashes && typeof fr.imageHashes === 'object' ? fr.imageHashes : {},
         };
         persistJson(FRAUD_REGISTRY_FILE, fraudRegistry);
       }
-      if (snap.dailyAnalytics && typeof snap.dailyAnalytics === 'object') {
-        const da = snap.dailyAnalytics as {
+      if (effOps?.dailyAnalytics && typeof effOps.dailyAnalytics === 'object') {
+        const da = effOps.dailyAnalytics as {
           buckets?: Record<string, DailyAnalyticsBucket>;
           lastDailyReportSentDate?: string;
         };
@@ -480,25 +599,26 @@ export async function hydrateServerStateFromRemote(): Promise<boolean> {
           lastDailyReportSentDate,
         });
       }
-      if (Array.isArray(snap.offerCodes)) {
-        offerCodes = sanitizeOfferCodes(snap.offerCodes);
-        persistJson(OFFERS_FILE, offerCodes);
-      }
-      if (snap.pendingProofFollowUps && typeof snap.pendingProofFollowUps === 'object') {
-        pendingProofFollowUps = snap.pendingProofFollowUps as Record<string, PendingProofFollowUp>;
+      if (effOps?.pendingProofFollowUps && typeof effOps.pendingProofFollowUps === 'object') {
+        pendingProofFollowUps = effOps.pendingProofFollowUps as Record<string, PendingProofFollowUp>;
         persistJson(PROOF_FOLLOWUPS_FILE, pendingProofFollowUps);
       }
-      if (snap.adminCredential) {
-        hydrateAdminCredentialFromRemote(snap.adminCredential);
+
+      const effAuth = authSnap ?? legacySnap?.adminCredential;
+      if (effAuth) {
+        hydrateAdminCredentialFromRemote(effAuth);
       }
       pruneOldCompletedPayments();
-      console.log('Restored bot configuration, plans, QR & state from Upstash cloud backup.');
+      lastCloudSaveAt = new Date().toISOString();
+      lastCloudSaveError = null;
+      console.log(`Restored bot state from Upstash cloud backup (${activeLeads.length} leads, ${paymentRequests.length} payments).`);
       return true;
     } finally {
       hydratingFromRemote = false;
     }
   } catch (err) {
-    console.warn('Remote state restore skipped:', err instanceof Error ? err.message : String(err));
+    lastCloudSaveError = err instanceof Error ? err.message : String(err);
+    console.warn('Remote state restore skipped:', lastCloudSaveError);
     return false;
   }
 }
@@ -580,20 +700,11 @@ function ensureApprovedLeadMarked(leadId: string, approvedAtIso: string | null) 
 }
 
 export function pruneOldCompletedPayments(): number {
-  const todayIst = getIstDateKey();
-  const before = paymentRequests.length;
-  const kept: PaymentApprovalRequest[] = [];
+  // Never auto-delete approved/rejected/pending payment records — keep history permanently
+  // (up to 1000 records) until the owner explicitly taps Clear History.
   let leadsTouched = false;
-
   for (const req of paymentRequests) {
-    if (req.status === 'pending') {
-      kept.push(req);
-      continue;
-    }
-    const dayKey = getIstDateKey(req.reviewedAt || req.createdAt);
-    if (dayKey === todayIst) {
-      kept.push(req);
-    } else if (req.status === 'approved') {
+    if (req.status === 'approved') {
       const lead = activeLeads.find((l) => l.id === req.leadId);
       if (lead && lead.status !== 'approved') {
         lead.status = 'approved';
@@ -602,14 +713,10 @@ export function pruneOldCompletedPayments(): number {
       }
     }
   }
-
-  const removed = before - kept.length;
-  if (removed > 0) {
-    paymentRequests = kept;
-    if (leadsTouched) persistJson(LEADS_FILE, activeLeads);
-    persistJson(PAYMENTS_FILE, paymentRequests);
+  if (leadsTouched) {
+    persistJson(LEADS_FILE, activeLeads);
   }
-  return removed;
+  return 0;
 }
 
 export function clearCompletedPaymentHistory(): {
@@ -3930,7 +4037,7 @@ export function tryResolveInstantCustomerReply(params: {
       `UPI ID: ${getEffectiveUpiId(cfg)}`,
       amountLine,
       '',
-      'Neeche Pay Now button se ya QR scan karke payment karo, aur phir payment screenshot + 12-digit UTR yahin bhej do. Approve hote hi turant app mil jayega!',
+      '• "PAY NOW" dabayein (PhonePe/GPay/Paytm khul jayega) YA "Copy UPI" dabayein (bina browser ke direct UPI copy!).\n• Apne UPI app me khud amount daalkar pay karein (koi note nahi lagana), phir payment screenshot + 12-digit UTR yahin bhej dein.',
     ].join('\n');
     return {
       handled: true,
@@ -4843,7 +4950,7 @@ export function createPaymentApprovalRequest(params: {
     reviewedAt: null,
   };
 
-  paymentRequests = [reqObj, ...paymentRequests].slice(0, 100);
+  paymentRequests = [reqObj, ...paymentRequests].slice(0, 1000);
   persistJson(PAYMENTS_FILE, paymentRequests);
   cancelPendingProofFollowUp(params.leadId);
   recordAnalyticsEvent('payment_submitted');
@@ -5964,6 +6071,9 @@ export function getLiveBotStatus(): LiveBotStatus {
     webhookEnabled: webhookMeta.enabled,
     webhookUrl: webhookMeta.url || null,
     remotePersistenceEnabled: isRemotePersistenceEnabled(),
+    lastCloudSaveAt,
+    lastCloudSaveError,
+    persistentDiskConfigured: isPersistentDiskConfigured(),
     ...keyDiag,
   };
 }
@@ -6047,20 +6157,11 @@ export function buildPayNowInfoForChat(params: {
   const cleanUpiId = upiId.replace(/\s+/g, '');
   if (!/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(cleanUpiId)) return null;
 
-  // Keep UPI intent strictly clean (no tn/note keywords like "Smart Predictor Pro",
-  // no mismatched pn, literal "@" and decimal ".00" amount) so PhonePe/GPay/Paytm don't flag or fail.
-  const upiParts = [`pa=${cleanUpiId}`];
-  const hasAmt = Boolean(resolved.amountInr && resolved.amountInr > 0);
-  if (hasAmt) {
-    upiParts.push(`am=${Number(resolved.amountInr).toFixed(2)}`);
-  }
-  upiParts.push('cu=INR');
-  const upiUri = `upi://pay?${upiParts.join('&')}`;
+  // Keep UPI intent 100% open & clean: NO fixed "am=", NO "tn=" note, NO "pn=" name.
+  // Works just like scanning a real QR code — customer chooses UPI app & types amount themselves.
+  const upiUri = `upi://pay?pa=${cleanUpiId}&cu=INR`;
 
   const redirectQuery = new URLSearchParams({ pa: cleanUpiId });
-  if (hasAmt) {
-    redirectQuery.set('am', Number(resolved.amountInr).toFixed(2));
-  }
   if (resolved.planTitle) {
     redirectQuery.set('plan', resolved.planTitle.slice(0, 60));
   }
@@ -6069,7 +6170,7 @@ export function buildPayNowInfoForChat(params: {
   const redirectUrl = base ? `${base}/pay/upi?${redirectQuery.toString()}` : upiUri;
 
   return {
-    label: hasAmt ? `Pay Now (₹${resolved.amountInr})` : 'Pay Now (UPI)',
+    label: 'PAY NOW · Open UPI Apps',
     url: redirectUrl,
     upiUri,
     amount: resolved.amountInr ?? undefined,
@@ -6083,24 +6184,69 @@ async function sendTelegramScannerPhoto(
   token: string,
   chatId: number,
   caption: string,
-  payButton?: { label: string; url: string } | null,
+  payButton?: { label: string; url: string; upiUri?: string } | null,
 ) {
-  const replyMarkupObj =
-    payButton && /^https?:\/\//i.test(payButton.url)
-      ? { inline_keyboard: [[{ text: payButton.label, url: payButton.url }]] }
-      : undefined;
+  const activeUpi = getEffectiveUpiId(activeConfig).replace(/\s+/g, '');
+  const hasValidUpi = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(activeUpi);
+  const hasPayUrl = Boolean(payButton && /^https?:\/\//i.test(payButton.url));
 
-  const fallbackSendText = async () => {
-    await callTelegramApi(
-      token,
-      'sendMessage',
+  const styledRows: Array<Array<Record<string, unknown>>> = [];
+  if (hasPayUrl && payButton) {
+    styledRows.push([
       {
-        chat_id: chatId,
-        text: `${caption}\n\nUPI ID: ${getEffectiveUpiId(activeConfig)}`,
-        ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+        text: payButton.label || 'PAY NOW · Open UPI Apps',
+        url: payButton.url,
+        style: 'success',
       },
-      20000,
-    );
+    ]);
+  }
+  if (hasValidUpi) {
+    styledRows.push([
+      {
+        text: `Copy UPI: ${activeUpi}`,
+        copy_text: { text: activeUpi },
+        style: 'primary',
+      },
+    ]);
+  }
+
+  const plainRows: Array<Array<Record<string, unknown>>> = [];
+  if (hasPayUrl && payButton) {
+    plainRows.push([{ text: payButton.label || 'PAY NOW · Open UPI Apps', url: payButton.url }]);
+  }
+
+  const replyMarkupObj = styledRows.length > 0 ? { inline_keyboard: styledRows } : undefined;
+  const plainMarkupObj = plainRows.length > 0 ? { inline_keyboard: plainRows } : undefined;
+
+  const fallbackSendText = async (usePlain = false) => {
+    const markup = usePlain ? plainMarkupObj : replyMarkupObj;
+    try {
+      await callTelegramApi(
+        token,
+        'sendMessage',
+        {
+          chat_id: chatId,
+          text: `${caption}\n\nUPI ID: ${activeUpi || getEffectiveUpiId(activeConfig)}`,
+          ...(markup ? { reply_markup: markup } : {}),
+        },
+        20000,
+      );
+    } catch {
+      if (!usePlain && plainMarkupObj) {
+        await callTelegramApi(
+          token,
+          'sendMessage',
+          {
+            chat_id: chatId,
+            text: `${caption}\n\nUPI ID: ${activeUpi || getEffectiveUpiId(activeConfig)}`,
+            reply_markup: plainMarkupObj,
+          },
+          20000,
+        );
+      } else {
+        throw new Error('Could not send QR payment message.');
+      }
+    }
   };
 
   // Fast path: reuse cached Telegram file_id (< 0.2s, zero multipart re-upload & zero AbortError!)
@@ -6119,7 +6265,27 @@ async function sendTelegramScannerPhoto(
       );
       return;
     } catch {
-      cachedScannerTelegramFileId = null;
+      // Retry once with plain markup in case an older Bot API rejects style/copy_text
+      if (plainMarkupObj) {
+        try {
+          await callTelegramApi(
+            token,
+            'sendPhoto',
+            {
+              chat_id: chatId,
+              photo: cachedScannerTelegramFileId,
+              caption: caption.slice(0, 1000),
+              reply_markup: plainMarkupObj,
+            },
+            15000,
+          );
+          return;
+        } catch {
+          cachedScannerTelegramFileId = null;
+        }
+      } else {
+        cachedScannerTelegramFileId = null;
+      }
     }
   }
 
@@ -6129,22 +6295,28 @@ async function sendTelegramScannerPhoto(
     return;
   }
 
-  try {
+  const uploadPhoto = async (markup: { inline_keyboard: Array<Array<Record<string, unknown>>> } | undefined) => {
     const form = new FormData();
     form.append('chat_id', String(chatId));
     form.append('caption', caption.slice(0, 1000));
-    if (replyMarkupObj) {
-      form.append('reply_markup', JSON.stringify(replyMarkupObj));
+    if (markup) {
+      form.append('reply_markup', JSON.stringify(markup));
     }
     const ext = scanner.mimeType === 'image/png' ? 'png' : 'jpg';
     const blob = new Blob([new Uint8Array(scanner.buffer)], { type: scanner.mimeType });
     form.append('photo', blob, `scanner.${ext}`);
-
-    const res = await fetchWithTimeout(
+    return fetchWithTimeout(
       `https://api.telegram.org/bot${token}/sendPhoto`,
       { method: 'POST', body: form },
       22000,
     );
+  };
+
+  try {
+    let res = await uploadPhoto(replyMarkupObj);
+    if (!res.ok && plainMarkupObj && replyMarkupObj !== plainMarkupObj) {
+      res = await uploadPhoto(plainMarkupObj);
+    }
     if (!res.ok) {
       await fallbackSendText();
       return;

@@ -32,11 +32,13 @@ import {
   disableTelegramWebhook,
   enableTelegramWebhook,
   exportFullBotBackup,
+  flushRemoteStateNow,
   generateHumanBotReply,
   getActiveBotConfig,
   getBotBehaviorRules,
   getBroadcastLogs,
   getDailyAnalyticsSummary,
+  getEffectiveUpiId,
   getGameProofLinks,
   getLeadById,
   getLiveBotStatus,
@@ -305,7 +307,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const ip = getClientIp(req);
     const limit = checkLoginRateLimit(ip);
@@ -323,6 +325,7 @@ async function startServer() {
       res.status(claimed.status).json({ error: claimed.error });
       return;
     }
+    await flushRemoteStateNow().catch(() => {});
     clearLoginFailures(ip);
     const session = issueAdminSessionToken();
     res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
@@ -401,85 +404,75 @@ async function startServer() {
     requireAdminAuth(req, res, next);
   });
 
-  // Universal UPI App Chooser redirect page for Telegram "Pay Now" button
+  // Universal UPI App Chooser redirect page — open amount, zero note (exact real QR scan experience)
   app.get('/pay/upi', (req, res) => {
     const activeCfg = getActiveBotConfig();
-    const rawPa = str(req.query.pa, 120).replace(/\s+/g, '') || activeCfg.profile.upiId.trim();
-    const pa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(rawPa) ? rawPa : activeCfg.profile.upiId.trim();
+    const fallbackUpi = getEffectiveUpiId(activeCfg);
+    const rawPa = str(req.query.pa, 120).replace(/\s+/g, '') || fallbackUpi;
+    const pa = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(rawPa) ? rawPa : fallbackUpi;
     if (!pa) {
       res.status(400).send('UPI ID is not configured yet.');
       return;
     }
 
-    // Display-only plan label on the webpage (never injected into upi://pay note or payee name)
-    const displayPlan =
-      str(req.query.plan, 60) ||
-      str(req.query.tn, 80) ||
-      activeCfg.profile.productName ||
-      'Plan Payment';
-    const amNum = Number(req.query.am);
-    const hasAmount = Number.isFinite(amNum) && amNum > 0 && amNum <= 1000000;
-    const amDisplay = hasAmount ? (Number.isInteger(amNum) ? String(amNum) : amNum.toFixed(2)) : '';
-    const amFixed = hasAmount ? amNum.toFixed(2) : '';
-
-    // Clean NPCI UPI query: literal "@", decimal ".00" amount, NO "tn" note ("Smart Predictor Pro"),
-    // NO mismatched "pn" so PhonePe / GPay / Paytm pull the real bank-verified holder name directly.
-    const upiParts = [`pa=${pa}`];
-    if (amFixed) upiParts.push(`am=${amFixed}`);
-    upiParts.push('cu=INR');
-    const cleanUpiQuery = upiParts.join('&');
-
+    // Pure NPCI open-amount UPI link: NO fixed "am=", NO "tn=" note, NO "pn=" name.
+    // Customer picks PhonePe / GPay / Paytm / any UPI app & types amount themselves.
+    const cleanUpiQuery = `pa=${pa}&cu=INR`;
     const upiUrl = `upi://pay?${cleanUpiQuery}`;
     const androidIntentUrl = `intent://pay?${cleanUpiQuery}#Intent;scheme=upi;end`;
     const phonePeUrl = `phonepe://pay?${cleanUpiQuery}`;
     const paytmUrl = `paytmmp://pay?${cleanUpiQuery}`;
     const gpayUrl = `tez://upi/pay?${cleanUpiQuery}`;
 
-    const safeDisplayAmount = amDisplay
-      ? `₹${Number(amDisplay).toLocaleString('en-IN')}`
-      : 'Plan Amount';
     const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pay ${escapeHtml(safeDisplayAmount)} via UPI</title>
+  <title>Direct UPI Payment</title>
   <style>
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f1f5f9; padding: 16px; color: #0f172a; }
-    .card { width: 100%; max-width: 400px; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; text-align: center; box-shadow: 0 8px 24px rgba(15,23,42,0.06); }
-    .badge { display: inline-block; background: #e0f2fe; color: #0369a1; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; }
-    h1 { margin: 12px 0 4px; font-size: 32px; font-weight: 700; }
-    .note { margin: 0 0 16px; font-size: 13px; color: #475569; }
-    .upi-box { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 10px 12px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .upi-id { font-family: monospace; font-size: 13px; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .copy-btn { background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; color: #334155; flex-shrink: 0; }
-    .pay-btn { display: block; width: 100%; padding: 14px 18px; background: #0284c7; color: #fff; text-decoration: none; font-weight: 700; font-size: 15px; border-radius: 12px; margin-bottom: 10px; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f172a; padding: 16px; color: #0f172a; }
+    .card { width: 100%; max-width: 390px; background: #ffffff; border-radius: 20px; padding: 24px 20px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.32); }
+    .badge { display: inline-flex; align-items: center; gap: 6px; background: #dcfce7; color: #166534; font-size: 11.5px; font-weight: 700; padding: 5px 12px; border-radius: 999px; letter-spacing: 0.02em; }
+    h1 { margin: 14px 0 4px; font-size: 23px; font-weight: 800; color: #0f172a; letter-spacing: -0.02em; }
+    .note { margin: 0 0 18px; font-size: 13px; color: #475569; line-height: 1.45; }
+    .upi-box { background: #f8fafc; border: 1.5px dashed #94a3b8; border-radius: 12px; padding: 11px 12px; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .upi-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .copy-btn { background: #0f172a; border: none; border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 700; cursor: pointer; color: #fff; flex-shrink: 0; }
+    .pay-btn { display: block; width: 100%; padding: 15px 18px; background: linear-gradient(135deg, #16a34a, #15803d); color: #fff; text-decoration: none; font-weight: 800; font-size: 15.5px; border-radius: 14px; margin-bottom: 12px; box-shadow: 0 6px 18px rgba(22,163,74,0.35); letter-spacing: 0.01em; }
     .app-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
-    .app-btn { display: block; padding: 10px 6px; background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 10px; text-decoration: none; font-size: 12.5px; font-weight: 600; }
-    .alt-btn { display: block; width: 100%; padding: 11px 16px; background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; text-decoration: none; font-weight: 600; font-size: 13px; border-radius: 10px; }
+    .app-btn { display: block; padding: 12px 6px; background: #f8fafc; color: #0f172a; border: 1.5px solid #e2e8f0; border-radius: 12px; text-decoration: none; font-size: 13px; font-weight: 700; }
+    .alt-btn { display: block; width: 100%; padding: 11px 16px; background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1; text-decoration: none; font-weight: 700; font-size: 13px; border-radius: 12px; }
     .hint { margin-top: 14px; font-size: 12px; color: #64748b; line-height: 1.5; }
   </style>
 </head>
 <body>
   <div class="card">
-    <span class="badge">${escapeHtml(displayPlan)}</span>
-    <h1>${escapeHtml(safeDisplayAmount)}</h1>
-    <p class="note">Safe Direct UPI Checkout</p>
+    <span class="badge">DIRECT UPI CHECKOUT</span>
+    <h1>Choose Your UPI App</h1>
+    <p class="note">Apna UPI app chunein, amount khud daalein aur seedha pay karein. Koi note lagane ki zaroorat nahi hai.</p>
     <div class="upi-box">
       <span class="upi-id" id="upiText">${escapeHtml(pa)}</span>
       <button type="button" class="copy-btn" onclick="copyUpi()">Copy UPI</button>
     </div>
-    <a class="pay-btn" href="${escapeHtml(upiUrl)}">Open UPI App &amp; Pay ${escapeHtml(safeDisplayAmount)}</a>
+    <a class="pay-btn" href="${escapeHtml(upiUrl)}">Open UPI Apps &amp; Pay</a>
     <div class="app-grid">
       <a class="app-btn" href="${escapeHtml(phonePeUrl)}">PhonePe</a>
       <a class="app-btn" href="${escapeHtml(paytmUrl)}">Paytm</a>
       <a class="app-btn" href="${escapeHtml(gpayUrl)}">GPay</a>
     </div>
     <a class="alt-btn" href="${escapeHtml(androidIntentUrl)}">Choose Any Other UPI App</a>
-    <p class="hint">Agar kisi app me direct payment fail ho to upar <strong>Copy UPI</strong> karke apna UPI app kholen aur direct <strong>${escapeHtml(safeDisplayAmount)}</strong> bhej dein. Payment ke baad screenshot Telegram bot chat me bhej dein.</p>
+    <p class="hint">Pay karne ke baad payment screenshot Telegram bot chat me bhej dein.</p>
   </div>
   <script>
+    (function autoOpenUpi() {
+      if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')) {
+        setTimeout(function() {
+          try { window.location.href = ${JSON.stringify(upiUrl)}; } catch (e) {}
+        }, 120);
+      }
+    })();
     function copyUpi() {
       const txt = ${JSON.stringify(pa)};
       const done = function() {
@@ -1549,9 +1542,24 @@ async function startServer() {
   await hydrateServerStateFromRemote();
   startTelegramBotIfConfigured();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`PredictorBot Studio server running on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const gracefulFlush = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, flushing bot state & password to cloud backup...`);
+    flushRemoteStateNow()
+      .catch(() => {})
+      .finally(() => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 4000);
+      });
+  };
+  process.on('SIGTERM', () => gracefulFlush('SIGTERM'));
+  process.on('SIGINT', () => gracefulFlush('SIGINT'));
 }
 
 void startServer();

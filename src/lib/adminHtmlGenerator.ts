@@ -2628,8 +2628,15 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const cloudActive = Boolean(state.status && state.status.remotePersistenceEnabled);
       const snapPlans = snap && snap.config && Array.isArray(snap.config.plans) ? snap.config.plans.length : 0;
       const hasQr = Boolean(snap && snap.customScannerDataUrl);
+      const diskActive = Boolean(state.status && state.status.persistentDiskConfigured);
+      const cloudErr = state.status && state.status.lastCloudSaveError ? String(state.status.lastCloudSaveError) : '';
+      const cloudSavedAt = state.status && state.status.lastCloudSaveAt ? fmtTime(state.status.lastCloudSaveAt) : '';
+      const cloudLabel = cloudActive
+        ? (cloudErr ? ('ERROR: ' + esc(cloudErr)) : ('ACTIVE' + (cloudSavedAt ? ' · Saved ' + esc(cloudSavedAt) : ' (Ready)')))
+        : (diskActive ? 'Persistent Disk ACTIVE' : 'NOT SET (Render redeploy par data/password reset hoga!)');
+      const cloudColor = cloudActive ? (cloudErr ? 'var(--red-text)' : 'var(--green-text)') : (diskActive ? 'var(--green-text)' : 'var(--amber-text)');
       box.innerHTML =
-        '<div>Upstash Cloud Sync: <strong style="color:' + (cloudActive ? 'var(--green-text)' : 'var(--amber-text)') + '">' + (cloudActive ? 'ACTIVE (Server Auto-Boot Sync)' : 'Not Set (Using Phone Auto-Restore)') + '</strong></div>' +
+        '<div>Permanent Cloud Save: <strong style="color:' + cloudColor + '">' + cloudLabel + '</strong></div>' +
         '<div>Phone Local Snapshot: <strong style="color:' + (snap ? 'var(--green-text)' : 'var(--muted)') + '">' +
         (snap ? ('Saved (' + snapPlans + ' Plans' + (hasQr ? ' + Custom QR' : '') + ' · ' + fmtTime(snap.savedAt) + ')') : 'Waiting for first sync...') +
         '</strong></div>';

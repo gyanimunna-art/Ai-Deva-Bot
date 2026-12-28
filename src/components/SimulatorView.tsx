@@ -445,7 +445,7 @@ export function SimulatorView({
                         <ExternalLink className="w-3.5 h-3.5 opacity-85 shrink-0" />
                       </a>
                       <p className="text-[10px] text-slate-500 text-center">
-                        PhonePe, GPay, Paytm, Navi aur sabhi UPI apps exact plan price ke saath khulenge
+                        PhonePe, GPay, Paytm ya koi bhi UPI app seedha khulega — apna amount khud daalkar pay karein (koi note nahi)
                       </p>
                     </div>
                   )}

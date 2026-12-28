@@ -3,8 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const CONFIGURED_DISK_DIR = (
+  process.env.BOT_DATA_DIR ||
+  process.env.RENDER_DISK_PATH ||
+  ''
+).trim();
+const DATA_DIR = CONFIGURED_DISK_DIR
+  ? path.resolve(CONFIGURED_DISK_DIR, 'auth')
+  : path.resolve(process.cwd(), 'data');
 const AUTH_FILE = path.join(DATA_DIR, 'admin_auth.json');
+
+export function isPersistentDiskConfigured(): boolean {
+  return Boolean(CONFIGURED_DISK_DIR);
+}
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const MAX_LOGIN_FAILURES = 5;
