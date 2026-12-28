@@ -1271,10 +1271,26 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           <span>Product Name</span>
           <input type="text" id="cfgProductName" />
         </label>
-        <label class="field">
-          <span>UPI ID (Pay Now &amp; QR ke liye)</span>
-          <input type="text" id="cfgUpiId" placeholder="yourname@okaxis" />
-        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Primary UPI ID</span>
+            <input type="text" id="cfgUpiId" placeholder="yourname@okaxis" />
+          </label>
+          <label class="field">
+            <span>Backup UPI ID (Optional)</span>
+            <input type="text" id="cfgBackupUpiId" placeholder="backup@oksbi" />
+          </label>
+        </div>
+        <div class="row-between" style="background:var(--bg-2);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:-4px 0 12px;gap:10px;">
+          <div style="font-size:12px;color:var(--ink-2);line-height:1.35;">
+            <strong style="color:var(--ink);">Active Payment UPI</strong>
+            <div style="font-size:11px;color:var(--muted);">Payment fail hone par bot Backup UPI auto-suggest karega.</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;cursor:pointer;">
+            <input type="checkbox" id="cfgUseBackupUpi" style="width:18px;height:18px;accent-color:var(--green-text);" />
+            Use Backup
+          </label>
+        </div>
         <label class="field">
           <span>App Download Link (Approval ke baad auto-delivery)</span>
           <input type="url" id="cfgAppUrl" placeholder="https://..." />
@@ -1496,12 +1512,57 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     const DEFAULT_SERVER_URL = ${JSON.stringify(safeDefaultUrl)};
     const STORAGE_URL_KEY = 'predictor_admin_server_url_v1';
     const STORAGE_SNAPSHOT_KEY = 'predictor_admin_snapshot_v1';
+    const STORAGE_BC_DRAFT_KEY = 'predictor_admin_bc_draft_v1';
 
     // Strictly in-memory session token (never stored in localStorage/sessionStorage)
     let AUTH_TOKEN = '';
     let AUTH_NEEDS_SETUP = false;
     let pollTimer = null;
+    let lastTypingAt = 0;
+    const dirtyEditors = { config: false, proof: false, offers: false, behavior: false, ops: false };
     const shotBlobCache = new Map();
+
+    function isUserTypingInPanel() {
+      const el = document.activeElement;
+      if (el) {
+        const tag = (el.tagName || '').toUpperCase();
+        const type = (el.type || '').toLowerCase();
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (tag === 'INPUT' && type !== 'checkbox' && type !== 'radio' && type !== 'file' && type !== 'button' && type !== 'submit') {
+          return true;
+        }
+      }
+      return (Date.now() - lastTypingAt) < 10000;
+    }
+
+    function saveBcDraft() {
+      try {
+        const draft = {
+          audience: (document.getElementById('bcAudience') && document.getElementById('bcAudience').value) || 'unpaid',
+          text: (document.getElementById('bcText') && document.getElementById('bcText').value) || '',
+          linkLabel: (document.getElementById('bcLinkLabel') && document.getElementById('bcLinkLabel').value) || '',
+          linkUrl: (document.getElementById('bcLinkUrl') && document.getElementById('bcLinkUrl').value) || ''
+        };
+        localStorage.setItem(STORAGE_BC_DRAFT_KEY, JSON.stringify(draft));
+      } catch (e) {}
+    }
+
+    function restoreBcDraft() {
+      try {
+        const raw = localStorage.getItem(STORAGE_BC_DRAFT_KEY);
+        if (!raw) return;
+        const d = JSON.parse(raw);
+        if (!d || typeof d !== 'object') return;
+        if (d.audience && document.getElementById('bcAudience')) document.getElementById('bcAudience').value = d.audience;
+        if (typeof d.text === 'string' && document.getElementById('bcText') && !document.getElementById('bcText').value) document.getElementById('bcText').value = d.text;
+        if (typeof d.linkLabel === 'string' && document.getElementById('bcLinkLabel') && !document.getElementById('bcLinkLabel').value) document.getElementById('bcLinkLabel').value = d.linkLabel;
+        if (typeof d.linkUrl === 'string' && document.getElementById('bcLinkUrl') && !document.getElementById('bcLinkUrl').value) document.getElementById('bcLinkUrl').value = d.linkUrl;
+      } catch (e) {}
+    }
+
+    function clearBcDraft() {
+      try { localStorage.removeItem(STORAGE_BC_DRAFT_KEY); } catch (e) {}
+    }
 
     let SERVER_URL = '';
     if (localStorage.getItem(STORAGE_URL_KEY)) {
@@ -1551,7 +1612,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           document.body.classList.remove('auth-locked');
           document.getElementById('authOverlay').classList.add('hidden');
           refreshAll(false);
-          if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 12000);
+          if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 50000);
         } else {
           showAuthLock('', AUTH_NEEDS_SETUP);
         }
@@ -1593,7 +1654,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         document.body.classList.remove('auth-locked');
         document.getElementById('authOverlay').classList.add('hidden');
         refreshAll(false);
-        if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 12000);
+        if (!pollTimer) pollTimer = setInterval(() => refreshAll(false), 50000);
       } catch (err) {
         showAuthLock(err.message || 'Sign in failed.', AUTH_NEEDS_SETUP);
       } finally {
@@ -2080,6 +2141,12 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           body: JSON.stringify({ audience, text, linkLabel, linkUrl, imageDataUrl: state.bcImageDataUrl, testOnly })
         });
         showToast(testOnly ? 'Test broadcast aapke Telegram par gaya!' : 'Broadcast bhej diya gaya (' + (res.broadcast?.sentCount || 0) + ' sent)');
+        if (!testOnly) {
+          clearBcDraft();
+          document.getElementById('bcText').value = '';
+          document.getElementById('bcLinkLabel').value = '';
+          document.getElementById('bcLinkUrl').value = '';
+        }
         await refreshAll(false);
       } catch (err) { showToast(err.message); }
     }
@@ -2220,6 +2287,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           body: JSON.stringify(state.behaviorRules)
         });
         if (res.rules) state.behaviorRules = res.rules;
+        dirtyEditors.behavior = false;
         showToast('Automation rules live bot par save ho gaye!');
       } catch (err) { showToast(err.message); }
     }
@@ -2310,6 +2378,8 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       document.getElementById('cfgLang').value = p.replyLanguage || 'hinglish';
       document.getElementById('cfgProductName').value = p.productName || '';
       document.getElementById('cfgUpiId').value = p.upiId || '';
+      if (document.getElementById('cfgBackupUpiId')) document.getElementById('cfgBackupUpiId').value = p.backupUpiId || '';
+      if (document.getElementById('cfgUseBackupUpi')) document.getElementById('cfgUseBackupUpi').checked = Boolean(p.useBackupUpi && p.backupUpiId);
       document.getElementById('cfgAppUrl').value = p.appDownloadUrl || '';
       document.getElementById('cfgAppMsg').value = p.appDeliveryMessage || '';
       document.getElementById('cfgOwnerHandle').value = p.ownerTelegramHandle || '';
@@ -2426,6 +2496,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       try {
         const res = await api('/api/bot/proof-links', { method: 'POST', body: JSON.stringify({ links: clean }) });
         state.proofLinks = res.links || clean;
+        dirtyEditors.proof = false;
         renderProofLinksEditor();
         showToast('Game proof links live bot par save ho gaye!');
       } catch (err) { showToast(err.message); }
@@ -2437,6 +2508,15 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       state.config.profile.replyLanguage = document.getElementById('cfgLang').value;
       state.config.profile.productName = document.getElementById('cfgProductName').value.trim() || state.config.profile.productName;
       state.config.profile.upiId = document.getElementById('cfgUpiId').value.trim();
+      const backupUpiEl = document.getElementById('cfgBackupUpiId');
+      const useBackupEl = document.getElementById('cfgUseBackupUpi');
+      const backupUpiVal = backupUpiEl ? backupUpiEl.value.trim() : (state.config.profile.backupUpiId || '');
+      state.config.profile.backupUpiId = backupUpiVal;
+      state.config.profile.useBackupUpi = Boolean(useBackupEl && useBackupEl.checked && backupUpiVal);
+      if (useBackupEl && useBackupEl.checked && !backupUpiVal) {
+        useBackupEl.checked = false;
+        showToast('Backup UPI use karne ke liye pehle Backup UPI ID daalein.');
+      }
       state.config.profile.appDownloadUrl = document.getElementById('cfgAppUrl').value.trim();
       state.config.profile.appDeliveryMessage = document.getElementById('cfgAppMsg').value.trim();
       state.config.profile.ownerTelegramHandle = document.getElementById('cfgOwnerHandle').value.trim();
@@ -2445,8 +2525,9 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       state.config.profile.trainingNotes = document.getElementById('cfgNotes').value.trim();
       try {
         await api('/api/bot/config', { method: 'POST', body: JSON.stringify(state.config) });
-        showToast('Settings, Plans & Doubts live bot par sync ho gaye!');
-        await refreshAll(false);
+        dirtyEditors.config = false;
+        showToast('Settings, UPI, Plans & Doubts live bot par sync ho gaye!');
+        await refreshAll(true);
       } catch (err) { showToast(err.message); }
     }
 
@@ -2691,6 +2772,15 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
 
     async function refreshAll(showConfirmToast) {
       if (!AUTH_TOKEN) return;
+      // Never refresh/re-render while user is typing or just typed (avoids wiping Broadcast & form text!)
+      if (!showConfirmToast && isUserTypingInPanel()) return;
+      if (showConfirmToast) {
+        dirtyEditors.config = false;
+        dirtyEditors.proof = false;
+        dirtyEditors.offers = false;
+        dirtyEditors.behavior = false;
+        dirtyEditors.ops = false;
+      }
       try {
         const [health, status, pays, leads, bcs, cfg, logsResp, behResp, proofResp, analyticsResp, bansResp, offersResp] = await Promise.all([
           api('/health'),
@@ -2724,12 +2814,14 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         state.trainingLogs = logsResp.logs || [];
         if (behResp && behResp.rules) {
           state.behaviorRules = behResp.rules;
-          renderBehaviorForm();
-          renderOpsSettingsForm();
+          if (!dirtyEditors.behavior) renderBehaviorForm();
+          if (!dirtyEditors.ops) renderOpsSettingsForm();
         }
         if (proofResp && Array.isArray(proofResp.links)) {
-          state.proofLinks = proofResp.links;
-          renderProofLinksEditor();
+          if (!dirtyEditors.proof) {
+            state.proofLinks = proofResp.links;
+            renderProofLinksEditor();
+          }
         }
         if (analyticsResp && analyticsResp.analytics) {
           state.analytics = analyticsResp.analytics;
@@ -2738,12 +2830,16 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           state.banned = bansResp.banned;
         }
         if (offersResp && Array.isArray(offersResp.offers)) {
-          state.offers = offersResp.offers;
-          renderOfferCodesEditor();
+          if (!dirtyEditors.offers) {
+            state.offers = offersResp.offers;
+            renderOfferCodesEditor();
+          }
         }
         if (cfg && cfg.profile) {
-          state.config = cfg;
-          populateConfigForm();
+          if (!dirtyEditors.config) {
+            state.config = cfg;
+            populateConfigForm();
+          }
         }
 
         if (status.syncedAt) {
@@ -2842,6 +2938,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           })
         });
         if (res && res.rules) state.behaviorRules = res.rules;
+        dirtyEditors.ops = false;
         showToast('Ops & Maintenance settings live saved!');
       } catch (err) {
         showToast(err.message);
@@ -2929,6 +3026,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       if (ta) {
         const snippet = '\\n\\nSpecial Offer Code: ' + o.code + ' (₹' + (o.discountInr || 0) + ' OFF)';
         ta.value = (ta.value || '').trim() + snippet;
+        saveBcDraft();
         showToast(o.code + ' broadcast text me add ho gaya!');
       }
     }
@@ -2940,6 +3038,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           body: JSON.stringify({ offers: state.offers })
         });
         state.offers = res.offers || [];
+        dirtyEditors.offers = false;
         renderOfferCodesEditor();
         showToast('Offer codes live save ho gaye!');
       } catch (err) {
@@ -2947,7 +3046,33 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       }
     }
 
+    // Track typing globally so background 50s auto-refresh never interrupts or wipes any typed text
+    document.addEventListener('input', (ev) => {
+      lastTypingAt = Date.now();
+      const t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.id === 'bcText' || t.id === 'bcLinkLabel' || t.id === 'bcLinkUrl' || t.id === 'bcAudience') {
+        saveBcDraft();
+      }
+      if (t.closest('#proofLinksEditor')) dirtyEditors.proof = true;
+      else if (t.closest('#offerCodesEditor')) dirtyEditors.offers = true;
+      else if (t.closest('#tab-plans')) dirtyEditors.config = true;
+      else if (t.closest('#tab-train')) dirtyEditors.behavior = true;
+      else if (t.closest('#tab-server')) dirtyEditors.ops = true;
+    }, true);
+    document.addEventListener('change', (ev) => {
+      const t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.id === 'bcAudience') saveBcDraft();
+      if (t.closest('#proofLinksEditor')) dirtyEditors.proof = true;
+      else if (t.closest('#offerCodesEditor')) dirtyEditors.offers = true;
+      else if (t.closest('#tab-plans')) dirtyEditors.config = true;
+      else if (t.closest('#tab-train')) dirtyEditors.behavior = true;
+      else if (t.closest('#tab-server')) dirtyEditors.ops = true;
+    }, true);
+
     document.getElementById('serverUrlInput').value = SERVER_URL || '';
+    restoreBcDraft();
     renderSimFeed();
     renderBackupStatus();
     checkAuthStatus();

@@ -74,6 +74,7 @@ import {
   tryApplyOfferCodeFromMessage,
   setLeadBlockedState,
   tryResolveGameProofLinkRequest,
+  tryResolveInstantCustomerReply,
   startTelegramBotIfConfigured,
   transcribeAudioBase64,
   tryCompleteAwaitingUtr,
@@ -1235,6 +1236,62 @@ async function startServer() {
           sendScanner: false,
           selectedPlan: '',
           detectedIntent: 'doubt_resolved',
+          lead,
+        });
+        return;
+      }
+
+      const instantReply = tryResolveInstantCustomerReply({
+        leadId,
+        message,
+        cfg,
+      });
+      if (instantReply.handled && instantReply.reply) {
+        const payBtn = instantReply.sendScanner
+          ? buildPayNowInfoForChat({
+              selectedPlan: instantReply.selectedPlan || '',
+              userText: message,
+              replyText: instantReply.reply,
+              leadInterestedPlan: getLeadById(leadId)?.interestedPlan,
+              config: cfg,
+            })
+          : null;
+        const now = new Date().toISOString();
+        const scannerUrl = `/api/bot/scanner?v=${Date.now()}`;
+        const customerTurn: ChatTurn = {
+          id: `sim_u_${Date.now()}`,
+          role: 'customer',
+          text: message,
+          timestamp: now,
+        };
+        const botTurn: ChatTurn = {
+          id: `sim_b_${Date.now() + 1}`,
+          role: 'bot',
+          text: instantReply.reply,
+          timestamp: new Date(Date.now() + 80).toISOString(),
+          imageUrl: instantReply.sendScanner ? scannerUrl : undefined,
+          imageCaption: instantReply.sendScanner
+            ? `UPI ID: ${cfg.profile.upiId || 'Check Scanner'}`
+            : undefined,
+          attachmentType: instantReply.sendScanner ? 'scanner' : undefined,
+          paymentButton: payBtn ?? undefined,
+        };
+        const lead = appendTurnsToLead({
+          id: leadId,
+          customerName,
+          customerHandle: '@test_customer',
+          channel: 'simulator',
+          interestedPlan: payBtn?.planTitle || instantReply.selectedPlan || '',
+          status: instantReply.detectedIntent || 'new',
+          turns: [customerTurn, botTurn],
+          lastMessage: message,
+          scannerSent: Boolean(instantReply.sendScanner),
+        });
+        res.json({
+          botTurn,
+          sendScanner: Boolean(instantReply.sendScanner),
+          selectedPlan: payBtn?.planTitle || instantReply.selectedPlan || '',
+          detectedIntent: instantReply.detectedIntent || 'new',
           lead,
         });
         return;

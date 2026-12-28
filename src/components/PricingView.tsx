@@ -238,9 +238,11 @@ export function PricingView({
           </p>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs text-slate-500">UPI Payment ID</p>
+          <p className="text-xs text-slate-500">
+            Active UPI {profile.useBackupUpi && profile.backupUpiId ? '(Backup)' : '(Primary)'}
+          </p>
           <p className="mt-1.5 text-base font-medium text-slate-900 font-mono truncate">
-            {profile.upiId || 'Not set'}
+            {(profile.useBackupUpi && profile.backupUpiId ? profile.backupUpiId : profile.upiId) || 'Not set'}
           </p>
         </div>
       </div>
@@ -302,8 +304,55 @@ export function PricingView({
               maxLength={100}
               value={profile.upiId}
               onChange={(e) => onUpdateProfile({ upiId: e.target.value })}
-              placeholder="yourupi@oksbi"
+              placeholder="Primary UPI: yourupi@oksbi"
               className="flex-1 min-w-0 px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-600">
+                Backup UPI ID (Fail hone par auto-offer)
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50">
+                <button
+                  type="button"
+                  onClick={() => onUpdateProfile({ useBackupUpi: false })}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors ${
+                    !profile.useBackupUpi
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Primary
+                </button>
+                <button
+                  type="button"
+                  disabled={!String(profile.backupUpiId || '').trim()}
+                  onClick={() => onUpdateProfile({ useBackupUpi: true })}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors disabled:opacity-40 ${
+                    profile.useBackupUpi && profile.backupUpiId
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Backup
+                </button>
+              </div>
+            </div>
+            <input
+              type="text"
+              maxLength={100}
+              value={profile.backupUpiId || ''}
+              onChange={(e) => {
+                const val = e.target.value;
+                onUpdateProfile({
+                  backupUpiId: val,
+                  useBackupUpi: val.trim() ? profile.useBackupUpi : false,
+                });
+              }}
+              placeholder="Backup UPI: backupname@okaxis (optional)"
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
             />
           </div>
         </div>

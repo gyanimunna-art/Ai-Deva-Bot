@@ -27,6 +27,8 @@ export interface BotProfile {
   ownerPersona: string;
   discountPolicy: string;
   upiId: string;
+  backupUpiId?: string;
+  useBackupUpi?: boolean;
   paymentInstructions: string;
   appDownloadUrl: string;
   appDeliveryMessage: string;

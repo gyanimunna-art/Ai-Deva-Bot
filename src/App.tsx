@@ -524,7 +524,7 @@ function StudioWorkspace() {
       if (activeTab === 'approvals') {
         void fetchPayments();
       }
-    }, 15000);
+    }, 50000);
     return () => window.clearInterval(timer);
   }, [activeTab, fetchPayments, fetchRuntimeLeads]);
 

@@ -1623,15 +1623,37 @@ export function isPaymentProblemMessage(text: string): boolean {
   return mentionsPaymentContext;
 }
 
+export function getEffectiveUpiId(cfg: BotConfigPayload = activeConfig): string {
+  const primary = String(cfg.profile.upiId ?? '').trim();
+  const backup = String(cfg.profile.backupUpiId ?? '').trim();
+  if (cfg.profile.useBackupUpi && backup) {
+    return backup;
+  }
+  return primary || backup;
+}
+
+export function getAlternateUpiId(cfg: BotConfigPayload = activeConfig): string {
+  const primary = String(cfg.profile.upiId ?? '').trim();
+  const backup = String(cfg.profile.backupUpiId ?? '').trim();
+  const active = getEffectiveUpiId(cfg);
+  if (backup && backup.toLowerCase() !== active.toLowerCase()) return backup;
+  if (primary && primary.toLowerCase() !== active.toLowerCase()) return primary;
+  return '';
+}
+
 export function buildPaymentProblemCustomerReply(
   cfg: BotConfigPayload = activeConfig,
   hasScreenshot = false,
 ): string {
   const supportHandle = getPaymentSupportAdminHandle(cfg);
+  const altUpi = getAlternateUpiId(cfg);
+  const backupLine = altUpi
+    ? `\n\nAgar abhi turant try karna ho to aap hamare Backup UPI par pay karke screenshot bhej sakte ho:\nBackup UPI ID: ${altUpi}`
+    : '';
   if (hasScreenshot) {
-    return `Bhai aapka payment fail ho gaya hai (screenshot dekh liya). Tension mat lo — maine aapka screenshot, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Wo abhi aapka payment problem solve kara denge, ya aap seedha unse contact kar sakte ho.`;
+    return `Bhai aapka payment fail ho gaya hai (screenshot dekh liya). Tension mat lo — maine aapka screenshot, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Wo abhi aapka payment problem solve kara denge, ya aap seedha unse contact kar sakte ho.${backupLine}`;
   }
-  return `Bhai tension mat lo — agar payment fail ho raha hai ya koi UPI/payment problem aa rahi hai, to maine aapka message, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Aap chahein to fail payment ka screenshot bhi yahin bhej do, ya seedha ${supportHandle} se contact karke turant solve kara lo.`;
+  return `Bhai tension mat lo — agar payment fail ho raha hai ya koi UPI/payment problem aa rahi hai, to maine aapka message, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Aap chahein to fail payment ka screenshot bhi yahin bhej do, ya seedha ${supportHandle} se contact karke turant solve kara lo.${backupLine}`;
 }
 
 function captureSupportAdminChatIdIfMatched(from: Record<string, unknown>, chatId: number) {
@@ -1695,11 +1717,19 @@ export function getActiveBotConfig(): BotConfigPayload {
 export function setActiveBotConfig(next: BotConfigPayload): BotConfigPayload {
   const prevSupport = normalizeTelegramHandle(activeConfig.profile.paymentSupportAdminHandle);
   const nextSupport = normalizeTelegramHandle(next.profile.paymentSupportAdminHandle);
+  const nextBackupUpi = typeof next.profile.backupUpiId === 'string'
+    ? next.profile.backupUpiId.trim()
+    : (activeConfig.profile.backupUpiId || '');
+  const nextUseBackup = typeof next.profile.useBackupUpi === 'boolean'
+    ? next.profile.useBackupUpi
+    : Boolean(activeConfig.profile.useBackupUpi);
   activeConfig = {
     ...next,
     profile: {
       ...next.profile,
       paymentSupportAdminHandle: nextSupport,
+      backupUpiId: nextBackupUpi,
+      useBackupUpi: Boolean(nextUseBackup && nextBackupUpi),
     },
   };
   if (prevSupport.toLowerCase() !== nextSupport.toLowerCase()) {
@@ -1995,9 +2025,9 @@ function addTrainingLog(entry: TrainingSessionLog) {
 
 type GeminiTextModel = 'gemini-4-hydrogen' | 'gemini-helium' | 'gemini-3.5-flash-lite';
 const TEXT_MODEL_TIERS: readonly GeminiTextModel[] = [
-  'gemini-4-hydrogen',
-  'gemini-helium',
   'gemini-3.5-flash-lite',
+  'gemini-helium',
+  'gemini-4-hydrogen',
 ];
 
 interface GeminiKeyEntry {
@@ -2270,9 +2300,11 @@ async function createInteractionWithFailover(
     const ai = getAiClientForKey(entry.key);
     const attemptTimeoutMs = hasMore
       ? timeoutMs > 25000
-        ? Math.min(timeoutMs, 12000)
-        : Math.min(timeoutMs, 8000)
-      : Math.max(timeoutMs, 24000);
+        ? Math.min(timeoutMs, 11000)
+        : Math.min(timeoutMs, 5500)
+      : timeoutMs > 25000
+        ? Math.max(timeoutMs, 22000)
+        : Math.min(Math.max(timeoutMs, 10000), 14000);
 
     try {
       const requestPayload = {
@@ -2875,7 +2907,7 @@ CURRENT LIVE BOT CONFIGURATION:
 - Bot Name: ${activeConfig.profile.botName}
 - Product Name: ${activeConfig.profile.productName}
 - Discount Policy: ${activeConfig.profile.discountPolicy}
-- UPI ID: ${activeConfig.profile.upiId}
+- UPI ID (Active): ${getEffectiveUpiId(activeConfig)}${getAlternateUpiId(activeConfig) ? ` | Backup UPI: ${getAlternateUpiId(activeConfig)}` : ''}
 - Current Training Notes:
 ${activeConfig.profile.trainingNotes || '(none)'}
 - Current Custom Workflow Rules (OBEY/CLEAN/REPLACE IF CONFLICTING):
@@ -3051,6 +3083,7 @@ Return ONLY valid JSON:
     'ownerPersona',
     'discountPolicy',
     'upiId',
+    'backupUpiId',
     'paymentInstructions',
     'appDeliveryMessage',
   ];
@@ -3357,6 +3390,7 @@ export function saveCustomScannerImage(dataUrl: string): { scannerUrl: string } 
   }
   fs.writeFileSync(fullPath, buf);
   customScannerMeta = { filename, mimeType };
+  cachedScannerTelegramFileId = null;
   persistJson(SCANNER_META_FILE, customScannerMeta);
   return { scannerUrl: `/api/bot/scanner?v=${Date.now()}` };
 }
@@ -3369,6 +3403,7 @@ export function clearCustomScannerImage() {
     }
   }
   customScannerMeta = null;
+  cachedScannerTelegramFileId = null;
   if (fs.existsSync(SCANNER_META_FILE)) fs.unlinkSync(SCANNER_META_FILE);
   scheduleRemoteStateSave();
 }
@@ -3393,7 +3428,7 @@ export function getScannerImageResponse(): { buffer: Buffer; mimeType: string } 
     }
   }
 
-  const upi = escapeXml(activeConfig.profile.upiId || 'yourupi@oksbi');
+  const upi = escapeXml(getEffectiveUpiId(activeConfig) || 'yourupi@oksbi');
   const title = escapeXml(activeConfig.profile.productName || 'Smart Predictor');
   const modules: string[] = [];
   const size = 21;
@@ -3796,7 +3831,7 @@ DISCOUNT POLICY:
 ${safeDiscountPolicy}
 
 UPI ID & PAYMENT NOTE:
-UPI: ${config.profile.upiId}
+UPI: ${getEffectiveUpiId(config)}${getAlternateUpiId(config) ? `\nBackup UPI (sirf agar primary fail ho): ${getAlternateUpiId(config)}` : ''}
 ${config.profile.paymentInstructions}
 
 VERIFIED SAVED Q&A:
@@ -3813,23 +3848,149 @@ function shouldAllowScannerSend(
   isApprovedCustomer?: boolean,
 ): boolean {
   const lower = userMessage.toLowerCase();
-  if (isApprovedCustomer && /hosting|license|licence|key|process|step/i.test(lower)) {
+  if (isApprovedCustomer && /hosting|license|licence|key|process|step|होस्टिंग|लाइसेंस|की/i.test(lower)) {
     return false;
   }
   const explicitPaymentIntent =
     /\b(qr|scanner|scaner|upi|pay|payment|phonepe|gpay|paytm|bhej do|bhejo|de do|dedo|lena hai|kharid|buy|karna hai)\b/i.test(
       lower,
     ) ||
-    /(qr|scanner|upi)\s*(do|de|bhej)/i.test(lower);
+    /(qr|scanner|upi)\s*(do|de|bhej)/i.test(lower) ||
+    /(क्यूआर|स्कैनर|यूपीआई|पेमेंट|फोनपे|गूगल\s*पे|पेटीएम|भेजो|दे\s*दो|लेना\s*है|खरीद)/u.test(userMessage);
 
-  if (explicitPaymentIntent && /\b(qr|scanner|scaner|upi|pay|payment)\b/i.test(lower)) {
+  if (
+    explicitPaymentIntent &&
+    (/\b(qr|scanner|scaner|upi|pay|payment)\b/i.test(lower) ||
+      /(क्यूआर|स्कैनर|यूपीआई|पेमेंट)/u.test(userMessage))
+  ) {
     return true;
   }
   if (!modelWantsScanner) return false;
-  if (explicitPaymentIntent && (selectedPlan.length > 0 || /plan|trial|weekly|monthly|lifetime|pass/i.test(lower))) {
+  if (explicitPaymentIntent && (selectedPlan.length > 0 || /plan|trial|weekly|monthly|lifetime|pass|प्लान/i.test(lower))) {
     return true;
   }
   return false;
+}
+
+export function tryResolveInstantCustomerReply(params: {
+  leadId: string;
+  message: string;
+  cfg?: BotConfigPayload;
+}): {
+  handled: boolean;
+  reply?: string;
+  sendScanner?: boolean;
+  selectedPlan?: string;
+  detectedIntent?: LeadStatus;
+  kind?: 'greeting' | 'qr' | 'plans';
+} {
+  const cfg = params.cfg ?? activeConfig;
+  const raw = String(params.message ?? '').trim();
+  if (!raw) return { handled: false };
+  const lower = raw.toLowerCase();
+  const approved = isLeadApproved(params.leadId);
+  const words = raw.split(/\s+/).filter(Boolean);
+
+  // Never intercept approved customer hosting / license key questions
+  if (approved && /hosting|license|licence|key|process|step|होस्टिंग|लाइसेंस|की/i.test(lower)) {
+    return { handled: false };
+  }
+  // Never intercept explicit doubts / proof / scam / game questions
+  if (/(proof|प्रूफ|real|fake|scam|trust|game|गेम|aviator|chicken|fishing|ludo|mine|hack|how|kaise|कैसे|refund|fail|error|nahi\s*ho)/i.test(lower)) {
+    return { handled: false };
+  }
+
+  // 1. INSTANT QR / Scanner / UPI Request (< 0.2s, works even if Gemini is down/429!)
+  const isQrAsk =
+    /\b(qr|scanner|scaner|upi|barcode|pay\s*now|payment\s*link|pay\s*link|upi\s*id|phonepe|gpay|paytm)\b/i.test(
+      lower,
+    ) ||
+    /(क्यूआर|स्कैनर|यूपीआई|पे\s*लिंक|पेमेंट\s*लिंक|यूपीआई\s*आईडी)/u.test(raw) ||
+    /^(pay|payment|पेमेंट)\s*(karna|krna|kar|kr|do|bhejo|bhej|dedo|de\s*do|करना|करो|भेजो|दो|लिंक)?[.!?]*$/iu.test(
+      raw,
+    );
+
+  if (isQrAsk && words.length <= 12) {
+    const activePlans = cfg.plans.filter((p) => p.active);
+    const matchedPlan = activePlans.find((p) => {
+      const t = p.title.toLowerCase();
+      return (
+        (t && lower.includes(t)) ||
+        (p.priceInr > 0 && new RegExp(`\\b${p.priceInr}\\b`).test(raw))
+      );
+    });
+    const planLabel = matchedPlan ? `${matchedPlan.title} (${formatInr(matchedPlan.priceInr)})` : '';
+    const amountLine = matchedPlan
+      ? `Exact Amount: ${formatInr(matchedPlan.priceInr)}`
+      : `Allowed Amounts: ₹499, ₹500, ₹899 ya ₹900`;
+    const reply = [
+      planLabel
+        ? `Ye raha bhai ${planLabel} ka payment QR scanner!`
+        : 'Ye raha bhai payment QR scanner!',
+      `UPI ID: ${getEffectiveUpiId(cfg)}`,
+      amountLine,
+      '',
+      'Neeche Pay Now button se ya QR scan karke payment karo, aur phir payment screenshot + 12-digit UTR yahin bhej do. Approve hote hi turant app mil jayega!',
+    ].join('\n');
+    return {
+      handled: true,
+      kind: 'qr',
+      reply,
+      sendScanner: true,
+      selectedPlan: matchedPlan?.title || '',
+      detectedIntent: approved ? 'approved' : 'ready_to_buy',
+    };
+  }
+
+  // 2. INSTANT Greeting (< 0.1s, saves Gemini quota on every "Hi" / "/start"!)
+  const isGreeting =
+    words.length <= 3 &&
+    /^(\/start|hi+|hlo+|helo+|hello+|hey+|namaste|namaskar|ram\s*ram|bhai|bro|sir|boss|haan|ha|yo|हेलो|हाय|नमस्ते|भाई)[!.,\s]*$/iu.test(
+      raw,
+    );
+  if (isGreeting) {
+    const welcome =
+      (cfg.profile.welcomeMessage || '').trim() ||
+      'Haan bhai batao, kya help chahiye? Plans dekhne hain, proof chahiye ya payment QR?';
+    return {
+      handled: true,
+      kind: 'greeting',
+      reply: welcome,
+      sendScanner: false,
+      selectedPlan: '',
+      detectedIntent: approved ? 'approved' : 'new',
+    };
+  }
+
+  // 3. INSTANT Price / Plans List (< 0.1s, always exact live rates!)
+  const isPriceAsk =
+    words.length <= 8 &&
+    (/\b(price|prices|plan|plans|rate|rates|fees|fee|cost|charge|charges|kitna|kitne)\b/i.test(lower) ||
+      /(प्राइस|प्लान|रेट|कीमत|फीस|कितने\s*का|कितना)/u.test(raw));
+  if (isPriceAsk) {
+    const activePlans = cfg.plans.filter((p) => p.active);
+    if (activePlans.length > 0) {
+      const lines = activePlans.map(
+        (p) => `• ${p.title} (${p.duration}) — ${formatInr(p.priceInr)}`,
+      );
+      const reply = [
+        'Bhai ye rahe humare active plans:',
+        ...lines,
+        '',
+        'Kaun sa plan lena hai? Bas bolo "QR do" ya plan ka naam likho, main turant payment scanner bhej dunga!',
+      ].join('\n');
+      return {
+        handled: true,
+        kind: 'plans',
+        reply,
+        sendScanner: false,
+        selectedPlan: '',
+        detectedIntent: approved ? 'approved' : 'doubt_resolved',
+      };
+    }
+  }
+
+  return { handled: false };
 }
 
 function applyAntiTimepassPolicy(
@@ -5725,8 +5886,11 @@ async function handleTelegramUpdateError(
   sourceLabel: string,
 ) {
   const errMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const isAbort = /This operation was aborted|AbortError|aborted|timed out/i.test(errMsg);
   console.error(`${sourceLabel}:`, errMsg);
-  telegramStatus.lastError = errMsg.slice(0, 300);
+  telegramStatus.lastError = isAbort
+    ? 'Network slow tha (auto-retry ready). Ek baar phir message bhej kar dekhein.'
+    : errMsg.slice(0, 300);
 
   const isQuota = isQuotaOrRateLimitError(err);
   const isAuth = isAuthOrConfigError(err);
@@ -5762,7 +5926,7 @@ async function handleTelegramUpdateError(
   if (chatId && hasMessage) {
     await callTelegramApi(token, 'sendMessage', {
       chat_id: chatId,
-      text: 'Bhai abhi reply aane me thoda time lag raha hai — 10 second me dobara message bhej do.',
+      text: 'Bhai network thoda slow ho gaya tha — ek baar phir likh do ya "QR do" bhejo, turant jawab milega!',
     }).catch(() => {});
   }
 }
@@ -5869,7 +6033,7 @@ export function buildPayNowInfoForChat(params: {
   planTitle?: string;
 } | null {
   const cfg = params.config ?? activeConfig;
-  const upiId = (cfg.profile.upiId || '').trim();
+  const upiId = getEffectiveUpiId(cfg);
   if (!upiId) return null;
 
   const resolved = resolvePlanForPayment({
@@ -5913,6 +6077,8 @@ export function buildPayNowInfoForChat(params: {
   };
 }
 
+let cachedScannerTelegramFileId: string | null = null;
+
 async function sendTelegramScannerPhoto(
   token: string,
   chatId: number,
@@ -5924,37 +6090,77 @@ async function sendTelegramScannerPhoto(
       ? { inline_keyboard: [[{ text: payButton.label, url: payButton.url }]] }
       : undefined;
 
+  const fallbackSendText = async () => {
+    await callTelegramApi(
+      token,
+      'sendMessage',
+      {
+        chat_id: chatId,
+        text: `${caption}\n\nUPI ID: ${getEffectiveUpiId(activeConfig)}`,
+        ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+      },
+      20000,
+    );
+  };
+
+  // Fast path: reuse cached Telegram file_id (< 0.2s, zero multipart re-upload & zero AbortError!)
+  if (cachedScannerTelegramFileId) {
+    try {
+      await callTelegramApi(
+        token,
+        'sendPhoto',
+        {
+          chat_id: chatId,
+          photo: cachedScannerTelegramFileId,
+          caption: caption.slice(0, 1000),
+          ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
+        },
+        15000,
+      );
+      return;
+    } catch {
+      cachedScannerTelegramFileId = null;
+    }
+  }
+
   const scanner = getScannerImageResponse();
   if (scanner.mimeType === 'image/svg+xml') {
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `${caption}\n\nUPI ID: ${activeConfig.profile.upiId}`,
-      ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
-    });
+    await fallbackSendText();
     return;
   }
 
-  const form = new FormData();
-  form.append('chat_id', String(chatId));
-  form.append('caption', caption.slice(0, 1000));
-  if (replyMarkupObj) {
-    form.append('reply_markup', JSON.stringify(replyMarkupObj));
-  }
-  const ext = scanner.mimeType === 'image/png' ? 'png' : 'jpg';
-  const blob = new Blob([new Uint8Array(scanner.buffer)], { type: scanner.mimeType });
-  form.append('photo', blob, `scanner.${ext}`);
+  try {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', caption.slice(0, 1000));
+    if (replyMarkupObj) {
+      form.append('reply_markup', JSON.stringify(replyMarkupObj));
+    }
+    const ext = scanner.mimeType === 'image/png' ? 'png' : 'jpg';
+    const blob = new Blob([new Uint8Array(scanner.buffer)], { type: scanner.mimeType });
+    form.append('photo', blob, `scanner.${ext}`);
 
-  const res = await fetchWithTimeout(
-    `https://api.telegram.org/bot${token}/sendPhoto`,
-    { method: 'POST', body: form },
-    15000,
-  );
-  if (!res.ok) {
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `${caption}\n\nUPI ID: ${activeConfig.profile.upiId}`,
-      ...(replyMarkupObj ? { reply_markup: replyMarkupObj } : {}),
-    });
+    const res = await fetchWithTimeout(
+      `https://api.telegram.org/bot${token}/sendPhoto`,
+      { method: 'POST', body: form },
+      22000,
+    );
+    if (!res.ok) {
+      await fallbackSendText();
+      return;
+    }
+    const json = (await res.json()) as {
+      ok?: boolean;
+      result?: { photo?: Array<{ file_id?: string }> };
+    };
+    const photos = json?.result?.photo;
+    if (Array.isArray(photos) && photos.length > 0) {
+      const fid = String(photos[photos.length - 1]?.file_id ?? '');
+      if (fid) cachedScannerTelegramFileId = fid;
+    }
+  } catch (err) {
+    console.warn('Scanner photo upload timed out/failed, sending UPI text fallback:', err instanceof Error ? err.message : String(err));
+    await fallbackSendText();
   }
 }
 
@@ -6369,7 +6575,7 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
         text: result.reply,
         timestamp: new Date(Date.now() + 100).toISOString(),
         imageUrl: result.sendScanner ? '/api/bot/scanner' : undefined,
-        imageCaption: result.sendScanner ? `UPI: ${activeConfig.profile.upiId}` : undefined,
+        imageCaption: result.sendScanner ? `UPI: ${getEffectiveUpiId(activeConfig)}` : undefined,
         attachmentType: result.sendScanner ? 'scanner' : undefined,
         paymentButton: payBtn ?? undefined,
       },
@@ -6551,6 +6757,63 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
       });
     }
     telegramStatus.handledTelegramMessages += 1;
+    telegramStatus.lastError = null;
+    return;
+  }
+
+  // 4d. INSTANT Fast-Path for QR / Scanner / Plans / Greetings (< 0.2s, zero AI delay, zero 429 quota burn!)
+  const instantReply = tryResolveInstantCustomerReply({
+    leadId,
+    message: userText,
+    cfg: activeConfig,
+  });
+  if (instantReply.handled && instantReply.reply) {
+    const payBtn = instantReply.sendScanner
+      ? buildPayNowInfoForChat({
+          selectedPlan: instantReply.selectedPlan || '',
+          userText,
+          replyText: instantReply.reply,
+          leadInterestedPlan: existingLead?.interestedPlan,
+          config: activeConfig,
+        })
+      : null;
+
+    if (instantReply.sendScanner) {
+      await sendTelegramScannerPhoto(token, chatId, instantReply.reply, payBtn);
+    } else {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: instantReply.reply,
+      });
+    }
+
+    const now = new Date().toISOString();
+    appendTurnsToLead({
+      id: leadId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      telegramChatId: chatId,
+      interestedPlan: payBtn?.planTitle || instantReply.selectedPlan || existingLead?.interestedPlan || '',
+      status: instantReply.detectedIntent || existingLead?.status || 'new',
+      turns: [
+        { id: `tg_u_${Date.now()}`, role: 'customer', text: userText, timestamp: now },
+        {
+          id: `tg_b_${Date.now() + 1}`,
+          role: 'bot',
+          text: instantReply.reply,
+          timestamp: new Date(Date.now() + 80).toISOString(),
+          imageUrl: instantReply.sendScanner ? '/api/bot/scanner' : undefined,
+          imageCaption: instantReply.sendScanner ? `UPI: ${getEffectiveUpiId(activeConfig)}` : undefined,
+          attachmentType: instantReply.sendScanner ? 'scanner' : undefined,
+          paymentButton: payBtn ?? undefined,
+        },
+      ],
+      lastMessage: userText,
+      scannerSent: Boolean(instantReply.sendScanner),
+    });
+    telegramStatus.handledTelegramMessages += 1;
+    telegramStatus.lastError = null;
     return;
   }
 
@@ -6584,7 +6847,7 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
       text: result.reply,
       timestamp: new Date(Date.now() + 100).toISOString(),
       imageUrl: result.sendScanner ? '/api/bot/scanner' : undefined,
-      imageCaption: result.sendScanner ? `UPI: ${activeConfig.profile.upiId}` : undefined,
+      imageCaption: result.sendScanner ? `UPI: ${getEffectiveUpiId(activeConfig)}` : undefined,
       attachmentType: result.sendScanner ? 'scanner' : undefined,
       paymentButton: payBtn ?? undefined,
     },
