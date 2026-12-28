@@ -18,6 +18,7 @@ export const DEFAULT_BOT_CONFIG: BotConfigPayload = {
     appDeliveryMessage:
       'Payment confirm ho gayi bhai! Ye raha aapka Smart Predictor Pro app link. Koi dikkat aaye to message kar dena.',
     ownerTelegramHandle: '@PredictorOwnerSupport',
+    paymentSupportAdminHandle: '',
     guardrails:
       'Kabhi khud ko AI ya bot mat bolna aur kabhi menu/buttons mat dikhana. Payment approve hone se pehle app link mat dena. Har reply sirf 1-2 chhoti lines me rakho.',
     trainingNotes:

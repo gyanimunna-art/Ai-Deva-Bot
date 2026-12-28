@@ -10,7 +10,13 @@ export type LeadStatus =
   | 'closed';
 export type LeadChannel = 'telegram' | 'simulator';
 export type PaymentRequestStatus = 'pending' | 'approved' | 'rejected';
-export type BroadcastAudience = 'all' | 'approved' | 'unpaid';
+export type BroadcastAudience =
+  | 'all'
+  | 'approved'
+  | 'unpaid'
+  | 'qr_unpaid'
+  | 'proof_askers'
+  | 'pending';
 
 export interface BotProfile {
   botName: string;
@@ -25,6 +31,7 @@ export interface BotProfile {
   appDownloadUrl: string;
   appDeliveryMessage: string;
   ownerTelegramHandle: string;
+  paymentSupportAdminHandle?: string;
   guardrails: string;
   trainingNotes: string;
 }
@@ -49,6 +56,13 @@ export interface CustomerDoubt {
   active: boolean;
 }
 
+export interface GameProofLink {
+  id: string;
+  gameName: string;
+  proofUrl: string;
+  active: boolean;
+}
+
 export interface TrainingSessionLog {
   id: string;
   source: 'voice' | 'video' | 'screenshot' | 'ai_trainer' | 'command';
@@ -67,9 +81,67 @@ export interface BotBehaviorRules {
   antiTimepassGuard: boolean;
   qrFollowUpEnabled: boolean;
   qrFollowUpDelayMinutes: number;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  dailyReportEnabled?: boolean;
+  dailyReportHourIst?: number;
+  proofFollowUpEnabled?: boolean;
+  proofFollowUpDelayMinutes?: number;
   postApprovalHostingGuide: string;
   postApprovalLicenseKeyGuide: string;
   customWorkflowRules: string[];
+}
+
+export interface OfferCode {
+  id: string;
+  code: string;
+  discountInr: number;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: string;
+  active: boolean;
+  note: string;
+  createdAt: string;
+}
+
+export interface DailyAnalyticsBucket {
+  dateIst: string;
+  newCustomers: number;
+  totalMessages: number;
+  proofRequestsCount: number;
+  proofGames: Record<string, number>;
+  approvedPayments: number;
+  rejectedPayments: number;
+  pendingSubmitted: number;
+  revenueInr: number;
+  duplicateFraudBlocked: number;
+  failedPaymentsForwarded: number;
+  proofFollowUpsSent: number;
+}
+
+export interface FraudLockEntry {
+  firstLeadId: string;
+  customerName: string;
+  requestId: string;
+  status: string;
+  recordedAt: string;
+}
+
+export interface FraudLockRegistry {
+  utrs: Record<string, FraudLockEntry>;
+  imageHashes: Record<string, FraudLockEntry>;
+}
+
+export interface PendingProofFollowUp {
+  leadId: string;
+  telegramChatId: number | null;
+  channel: LeadChannel;
+  customerName: string;
+  gameName: string;
+  proofDeliveredAt: string;
+  dueAtMs: number;
+  sent: boolean;
+  cancelled: boolean;
 }
 
 export interface BotModifierPlanChange {
@@ -163,6 +235,11 @@ export interface CustomerLead {
   blockReason?: 'timepass' | 'payment_rejected_twice' | 'owner' | null;
   paymentRejections?: number;
   rejectionResetAt?: string | null;
+  lastProofGame?: string;
+  lastProofRequestedAt?: string | null;
+  appliedOfferCode?: string;
+  appliedDiscountInr?: number;
+  banNote?: string;
   transcript: ChatTurn[];
 }
 

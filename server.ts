@@ -25,6 +25,8 @@ import {
   appendTurnsToLead,
   buildBlockedReplyMessage,
   buildPayNowInfoForChat,
+  buildPaymentProblemCustomerReply,
+  cancelPendingProofFollowUp,
   clearCompletedPaymentHistory,
   clearCustomScannerImage,
   disableTelegramWebhook,
@@ -34,9 +36,14 @@ import {
   getActiveBotConfig,
   getBotBehaviorRules,
   getBroadcastLogs,
+  getDailyAnalyticsSummary,
+  getGameProofLinks,
   getLeadById,
   getLiveBotStatus,
+  getOfferCodes,
   getPaymentRequests,
+  getPaymentSupportAdminHandle,
+  getPermanentBannedLeads,
   getRuntimeLeads,
   getScannerImageResponse,
   getTrainingLogs,
@@ -45,19 +52,28 @@ import {
   hydrateLeadsFromCloud,
   hydrateServerStateFromRemote,
   isLeadCurrentlyBlocked,
+  isPaymentProblemMessage,
+  normalizeTelegramHandle,
   readScreenshotFile,
   restoreFullBotBackup,
   reviewPaymentRequest,
   runAiBotTrainer,
+  runPendingProofFollowUps,
   runPendingQrFollowUps,
   saveCustomScannerImage,
   saveScreenshotDataUrl,
+  scheduleProofFollowUp,
+  sendDailySalesReportToOwner,
   sendDirectOwnerReplyToLead,
   sendTelegramBroadcast,
   setActiveBotConfig,
   setBotBehaviorRules,
   setDetectedPublicBaseUrl,
+  setGameProofLinks,
+  setOfferCodes,
+  tryApplyOfferCodeFromMessage,
   setLeadBlockedState,
+  tryResolveGameProofLinkRequest,
   startTelegramBotIfConfigured,
   transcribeAudioBase64,
   tryCompleteAwaitingUtr,
@@ -203,6 +219,10 @@ function validateBotConfig(body: unknown): BotConfigPayload | null {
         'Payment approve ho gayi bhai! Ye raha aapka app.',
       ),
       ownerTelegramHandle: str(p.ownerTelegramHandle, 64, '@support'),
+      paymentSupportAdminHandle:
+        p.paymentSupportAdminHandle === undefined
+          ? getActiveBotConfig().profile.paymentSupportAdminHandle || ''
+          : normalizeTelegramHandle(str(p.paymentSupportAdminHandle, 64, '')),
       guardrails: str(p.guardrails, 800, ''),
       trainingNotes: str(p.trainingNotes, 2000, ''),
     },
@@ -503,6 +523,21 @@ async function startServer() {
     res.json({ ok: true, config: saved, syncedAt: getLiveBotStatus().syncedAt });
   });
 
+  // Game Proof Links (exact game -> Telegram proof channel URL, kept separate from AI prompt)
+  app.get('/api/bot/proof-links', (_req, res) => {
+    res.json({ links: getGameProofLinks() });
+  });
+
+  app.post('/api/bot/proof-links', (req, res) => {
+    const body = (req.body ?? {}) as { links?: unknown };
+    if (!Array.isArray(body.links)) {
+      res.status(400).json({ error: 'Invalid proof links array.' });
+      return;
+    }
+    const saved = setGameProofLinks(body.links);
+    res.json({ ok: true, links: saved });
+  });
+
   // Live Behavior Rules (1-pending lock, 12-digit UTR, Post-approval Hosting/License Key, Custom Rules)
   app.get('/api/bot/behavior', (_req, res) => {
     res.json({ rules: getBotBehaviorRules() });
@@ -531,6 +566,20 @@ async function startServer() {
         typeof body.qrFollowUpEnabled === 'boolean' ? body.qrFollowUpEnabled : undefined,
       qrFollowUpDelayMinutes:
         typeof body.qrFollowUpDelayMinutes === 'number' ? body.qrFollowUpDelayMinutes : undefined,
+      maintenanceMode:
+        typeof body.maintenanceMode === 'boolean' ? body.maintenanceMode : undefined,
+      maintenanceMessage:
+        typeof body.maintenanceMessage === 'string' ? body.maintenanceMessage : undefined,
+      dailyReportEnabled:
+        typeof body.dailyReportEnabled === 'boolean' ? body.dailyReportEnabled : undefined,
+      dailyReportHourIst:
+        typeof body.dailyReportHourIst === 'number' ? body.dailyReportHourIst : undefined,
+      proofFollowUpEnabled:
+        typeof body.proofFollowUpEnabled === 'boolean' ? body.proofFollowUpEnabled : undefined,
+      proofFollowUpDelayMinutes:
+        typeof body.proofFollowUpDelayMinutes === 'number'
+          ? body.proofFollowUpDelayMinutes
+          : undefined,
       postApprovalHostingGuide:
         typeof body.postApprovalHostingGuide === 'string'
           ? body.postApprovalHostingGuide
@@ -544,6 +593,69 @@ async function startServer() {
         : undefined,
     });
     res.json({ ok: true, rules: updated });
+  });
+
+  // #5 Daily Sales & Analytics Report
+  app.get('/api/bot/analytics', (_req, res) => {
+    res.json({ analytics: getDailyAnalyticsSummary() });
+  });
+
+  app.post('/api/bot/analytics/send-report', async (_req, res) => {
+    try {
+      const result = await sendDailySalesReportToOwner(true);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Report send failed.' });
+    }
+  });
+
+  // #7 Permanent Ban List (Scammer Block)
+  app.get('/api/bot/bans', (_req, res) => {
+    res.json({ banned: getPermanentBannedLeads() });
+  });
+
+  app.post('/api/bot/bans', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let targetId = str(body.leadId, 100);
+    if (!targetId) {
+      res.status(400).json({ error: 'Lead ID or Telegram numeric ID is required.' });
+      return;
+    }
+    if (/^\d+$/.test(targetId)) {
+      targetId = `tg_${targetId}`;
+    }
+    const note = str(body.note, 160);
+    const updated = setLeadBlockedState(targetId, true, note);
+    if (!updated) {
+      res.status(404).json({ error: 'Customer not found. Telegram numeric ID use karein (e.g. 123456789).' });
+      return;
+    }
+    res.json({ ok: true, lead: updated, banned: getPermanentBannedLeads() });
+  });
+
+  app.delete('/api/bot/bans/:id', (req, res) => {
+    const id = str(req.params.id, 100);
+    const updated = setLeadBlockedState(id, false);
+    if (!updated) {
+      res.status(404).json({ error: 'Banned lead not found.' });
+      return;
+    }
+    res.json({ ok: true, lead: updated, banned: getPermanentBannedLeads() });
+  });
+
+  // #8 Offer / Discount Codes
+  app.get('/api/bot/offers', (_req, res) => {
+    res.json({ offers: getOfferCodes() });
+  });
+
+  app.post('/api/bot/offers', (req, res) => {
+    const body = (req.body ?? {}) as { offers?: unknown };
+    if (!Array.isArray(body.offers)) {
+      res.status(400).json({ error: 'Invalid offer codes array.' });
+      return;
+    }
+    const saved = setOfferCodes(body.offers);
+    res.json({ ok: true, offers: saved });
   });
 
   // Training Logs + AI Self-Modifying Voice/Text Bot Engineer + Chat Video Training
@@ -712,7 +824,8 @@ async function startServer() {
   app.post('/api/bot/leads/:id/block', (req, res) => {
     const id = str(req.params.id, 100);
     const blocked = Boolean(req.body?.blocked);
-    const updated = setLeadBlockedState(id, blocked);
+    const note = str(req.body?.note, 160);
+    const updated = setLeadBlockedState(id, blocked, note);
     if (!updated) {
       res.status(404).json({ error: 'Lead not found.' });
       return;
@@ -737,14 +850,23 @@ async function startServer() {
 
   app.post('/api/bot/followups/run', async (_req, res) => {
     try {
-      const result = await runPendingQrFollowUps(true);
-      res.json({ ok: true, ...result });
+      const [qr, proof] = await Promise.all([
+        runPendingQrFollowUps(true),
+        runPendingProofFollowUps(true),
+      ]);
+      res.json({
+        ok: true,
+        sentCount: qr.sentCount + proof.sentCount,
+        qrSentCount: qr.sentCount,
+        proofSentCount: proof.sentCount,
+        leadsReminded: [...qr.leadsReminded, ...proof.leadsReminded],
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Follow-up run failed.' });
     }
   });
 
-  // Broadcast (Text + Image + Link together)
+  // Broadcast (Text + Image + Link together with Smart Targeted Segments)
   app.get('/api/bot/broadcasts', (_req, res) => {
     res.json({ broadcasts: getBroadcastLogs() });
   });
@@ -752,9 +874,18 @@ async function startServer() {
   app.post('/api/bot/broadcast', async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const rawAud = body.audience;
-      const audience: BroadcastAudience =
-        rawAud === 'approved' || rawAud === 'unpaid' ? rawAud : 'all';
+      const rawAud = String(body.audience ?? 'all');
+      const allowedAud = new Set<BroadcastAudience>([
+        'all',
+        'approved',
+        'unpaid',
+        'qr_unpaid',
+        'proof_askers',
+        'pending',
+      ]);
+      const audience: BroadcastAudience = allowedAud.has(rawAud as BroadcastAudience)
+        ? (rawAud as BroadcastAudience)
+        : 'all';
       const entry = await sendTelegramBroadcast({
         audience,
         text: str(body.text, 2000),
@@ -855,6 +986,30 @@ async function startServer() {
               typeof rawRules.qrFollowUpDelayMinutes === 'number'
                 ? rawRules.qrFollowUpDelayMinutes
                 : undefined,
+            maintenanceMode:
+              typeof rawRules.maintenanceMode === 'boolean'
+                ? rawRules.maintenanceMode
+                : undefined,
+            maintenanceMessage:
+              typeof rawRules.maintenanceMessage === 'string'
+                ? rawRules.maintenanceMessage
+                : undefined,
+            dailyReportEnabled:
+              typeof rawRules.dailyReportEnabled === 'boolean'
+                ? rawRules.dailyReportEnabled
+                : undefined,
+            dailyReportHourIst:
+              typeof rawRules.dailyReportHourIst === 'number'
+                ? rawRules.dailyReportHourIst
+                : undefined,
+            proofFollowUpEnabled:
+              typeof rawRules.proofFollowUpEnabled === 'boolean'
+                ? rawRules.proofFollowUpEnabled
+                : undefined,
+            proofFollowUpDelayMinutes:
+              typeof rawRules.proofFollowUpDelayMinutes === 'number'
+                ? rawRules.proofFollowUpDelayMinutes
+                : undefined,
             postApprovalHostingGuide:
               typeof rawRules.postApprovalHostingGuide === 'string'
                 ? rawRules.postApprovalHostingGuide
@@ -873,6 +1028,8 @@ async function startServer() {
       const restored = restoreFullBotBackup({
         config: validatedConfig,
         behaviorRules: sanitizedRules,
+        gameProofLinks: Array.isArray(body.gameProofLinks) ? body.gameProofLinks : undefined,
+        offerCodes: Array.isArray(body.offerCodes) ? body.offerCodes : undefined,
         customScannerDataUrl: scannerDataUrl,
       });
       res.json({ ok: true, ...restored });
@@ -923,6 +1080,28 @@ async function startServer() {
       const inlineConfig = body.config ? validateBotConfig(body.config) : null;
       const cfg = inlineConfig ?? getActiveBotConfig();
       const leadId = `sim_${sessionId}`;
+      cancelPendingProofFollowUp(leadId);
+
+      // #6 Maintenance Mode preview inside simulator
+      const currentRules = getBotBehaviorRules();
+      if (currentRules.maintenanceMode) {
+        const botTurn: ChatTurn = {
+          id: `sim_maint_${Date.now()}`,
+          role: 'bot',
+          text:
+            currentRules.maintenanceMessage ||
+            'Bhai abhi booking aur server maintenance par hai, thoda wait karo.',
+          timestamp: new Date().toISOString(),
+        };
+        res.json({
+          botTurn,
+          sendScanner: false,
+          selectedPlan: '',
+          detectedIntent: 'new',
+          lead: getLeadById(leadId),
+        });
+        return;
+      }
 
       // If simulator customer previously uploaded screenshot and is now sending 12-digit UTR:
       const utrCompletion = await tryCompleteAwaitingUtr({
@@ -938,6 +1117,125 @@ async function startServer() {
           detectedIntent: utrCompletion.status === 'submitted' ? 'payment_pending' : 'ready_to_buy',
           lead: utrCompletion.lead,
           createdPaymentRequest: utrCompletion.request,
+        });
+        return;
+      }
+
+      if (isPaymentProblemMessage(message)) {
+        const replyText = buildPaymentProblemCustomerReply(cfg, false);
+        const now = new Date().toISOString();
+        const customerTurn: ChatTurn = {
+          id: `sim_u_${Date.now()}`,
+          role: 'customer',
+          text: message,
+          timestamp: now,
+        };
+        const botTurn: ChatTurn = {
+          id: `sim_b_${Date.now() + 1}`,
+          role: 'bot',
+          text: replyText,
+          timestamp: new Date(Date.now() + 100).toISOString(),
+        };
+        const lead = appendTurnsToLead({
+          id: leadId,
+          customerName,
+          customerHandle: '@test_customer',
+          channel: 'simulator',
+          interestedPlan: getLeadById(leadId)?.interestedPlan || '',
+          status: 'ready_to_buy',
+          turns: [customerTurn, botTurn],
+          lastMessage: `Payment problem escalated to ${getPaymentSupportAdminHandle(cfg)}`,
+        });
+        res.json({
+          botTurn,
+          sendScanner: false,
+          selectedPlan: '',
+          detectedIntent: 'ready_to_buy',
+          lead,
+        });
+        return;
+      }
+
+      const offerAttempt = tryApplyOfferCodeFromMessage(leadId, message);
+      if (offerAttempt.applied && offerAttempt.replyText) {
+        const now = new Date().toISOString();
+        const botTurn: ChatTurn = {
+          id: `sim_off_${Date.now()}`,
+          role: 'bot',
+          text: offerAttempt.replyText,
+          timestamp: now,
+        };
+        const lead = appendTurnsToLead({
+          id: leadId,
+          customerName,
+          customerHandle: '@test_customer',
+          channel: 'simulator',
+          interestedPlan: getLeadById(leadId)?.interestedPlan || '',
+          status: 'ready_to_buy',
+          turns: [
+            { id: `sim_u_${Date.now()}`, role: 'customer', text: message, timestamp: now },
+            botTurn,
+          ],
+          lastMessage: offerAttempt.offer ? `Applied offer ${offerAttempt.offer.code}` : 'Expired offer attempted',
+        });
+        res.json({
+          botTurn,
+          sendScanner: false,
+          selectedPlan: '',
+          detectedIntent: 'ready_to_buy',
+          lead,
+        });
+        return;
+      }
+
+      const proofCheck = tryResolveGameProofLinkRequest({
+        leadId,
+        message,
+        history,
+        cfg,
+      });
+      if (proofCheck.handled && proofCheck.reply) {
+        const now = new Date().toISOString();
+        const customerTurn: ChatTurn = {
+          id: `sim_u_${Date.now()}`,
+          role: 'customer',
+          text: message,
+          timestamp: now,
+        };
+        const botTurn: ChatTurn = {
+          id: `sim_b_${Date.now() + 1}`,
+          role: 'bot',
+          text: proofCheck.reply,
+          timestamp: new Date(Date.now() + 100).toISOString(),
+        };
+        const lead = appendTurnsToLead({
+          id: leadId,
+          customerName,
+          customerHandle: '@test_customer',
+          channel: 'simulator',
+          interestedPlan: getLeadById(leadId)?.interestedPlan || '',
+          status: 'doubt_resolved',
+          turns: [customerTurn, botTurn],
+          lastMessage:
+            proofCheck.action === 'delivered_proof'
+              ? `Sent ${proofCheck.matchedGame} proof link`
+              : `Proof request: ${proofCheck.action}`,
+        });
+        if (proofCheck.action === 'delivered_proof' && proofCheck.matchedGame) {
+          scheduleProofFollowUp({
+            leadId,
+            telegramChatId: null,
+            channel: 'simulator',
+            customerName,
+            gameName: proofCheck.matchedGame,
+          });
+        }
+        res.json({
+          botTurn,
+          sendScanner: false,
+          selectedPlan: '',
+          detectedIntent: 'doubt_resolved',
+          lead,
         });
         return;
       }
@@ -1140,7 +1438,7 @@ async function startServer() {
       if (dataUrl) {
         screenshotUrl = saveScreenshotDataUrl(dataUrl);
       } else {
-        const amount = inlineConfig?.plans[0]?.priceInr ?? 599;
+        const amount = inlineConfig?.plans[0]?.priceInr ?? 499;
         const sampleSvg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220">
   <rect width="320" height="220" rx="14" fill="#F0FDF4" stroke="#BBF7D0" stroke-width="2"/>

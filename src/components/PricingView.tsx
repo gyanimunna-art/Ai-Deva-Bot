@@ -1,6 +1,7 @@
-import { Check, Edit3, Plus, QrCode, RotateCcw, Star, Trash2, Upload, X } from 'lucide-react';
-import { useRef, useState, type ChangeEvent } from 'react';
-import type { BotProfile, PricingPlan } from '../types/bot.ts';
+import { Check, Edit3, Link2, Plus, QrCode, RotateCcw, Star, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { authFetch } from '../lib/adminAuth.ts';
+import type { BotProfile, GameProofLink, PricingPlan } from '../types/bot.ts';
 
 interface PricingViewProps {
   profile: BotProfile;
@@ -54,7 +55,75 @@ export function PricingView({
   const [draft, setDraft] = useState<PlanDraft>(EMPTY_DRAFT);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [uploadingQr, setUploadingQr] = useState(false);
+  const [proofLinks, setProofLinks] = useState<GameProofLink[]>([]);
+  const [savingProofs, setSavingProofs] = useState(false);
+  const [proofStatus, setProofStatus] = useState<string | null>(null);
   const qrInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    authFetch('/api/bot/proof-links')
+      .then(async (r) => (r.ok ? ((await r.json()) as { links?: GameProofLink[] }) : null))
+      .then((d) => {
+        if (active && d && Array.isArray(d.links)) {
+          setProofLinks(d.links);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function addProofRow() {
+    setProofStatus(null);
+    setProofLinks((prev) => [
+      ...prev,
+      { id: `proof_${Date.now()}`, gameName: '', proofUrl: '', active: true },
+    ]);
+  }
+
+  function updateProofRow(id: string, patch: Partial<GameProofLink>) {
+    setProofStatus(null);
+    setProofLinks((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  }
+
+  function removeProofRow(id: string) {
+    setProofStatus(null);
+    setProofLinks((prev) => prev.filter((row) => row.id !== id));
+  }
+
+  async function saveProofLinksLive() {
+    setSavingProofs(true);
+    setProofStatus(null);
+    try {
+      const clean = proofLinks
+        .map((row) => ({
+          ...row,
+          gameName: row.gameName.trim(),
+          proofUrl: row.proofUrl.trim(),
+        }))
+        .filter((row) => row.gameName && row.proofUrl);
+      const invalid = clean.find((row) => !/^https?:\/\//i.test(row.proofUrl));
+      if (invalid) {
+        setProofStatus(`"${invalid.gameName}" ka link https:// se shuru hona chahiye.`);
+        return;
+      }
+      const res = await authFetch('/api/bot/proof-links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ links: clean }),
+      });
+      const data = (await res.json()) as { links?: GameProofLink[]; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Could not save proof links.');
+      if (Array.isArray(data.links)) setProofLinks(data.links);
+      setProofStatus('Saved live! Bot ab sirf exact game match hone par hi usi ka proof link bhejega.');
+    } catch (err) {
+      setProofStatus(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSavingProofs(false);
+    }
+  }
 
   const sortedPlans = [...plans].sort((a, b) => a.sortOrder - b.sortOrder);
   const activePlans = sortedPlans.filter((p) => p.active);
@@ -288,6 +357,38 @@ export function PricingView({
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
             />
           </label>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Owner Telegram @Handle
+              </span>
+              <input
+                type="text"
+                maxLength={64}
+                value={profile.ownerTelegramHandle}
+                onChange={(e) => onUpdateProfile({ ownerTelegramHandle: e.target.value })}
+                placeholder="@owner_username"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Problem Support Admin @Username
+              </span>
+              <input
+                type="text"
+                maxLength={64}
+                value={profile.paymentSupportAdminHandle || ''}
+                onChange={(e) => onUpdateProfile({ paymentSupportAdminHandle: e.target.value })}
+                placeholder="@payment_support_admin"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
+              />
+            </label>
+          </div>
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            Payment fail ya UPI error screenshot/message aane par bot turant is Problem Support Admin ko customer ke @username, screenshot aur IST date-time ke saath bhej dega. Direct DM ke liye is admin se ek baar bot par <span className="font-mono font-semibold">/start</span> bhejwa dein.
+          </p>
         </div>
       </section>
 
@@ -524,6 +625,93 @@ export function PricingView({
             ))}
           </div>
         )}
+      </section>
+
+      {/* Game Proof Links Manager */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+              <Link2 className="w-4 h-4 text-[#0284C7]" />
+              Game Proof Links (Telegram Proof Channels)
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Game ka naam aur uska exact Telegram proof channel link save karein. Bot khud se kabhi kisi game ka naam reveal nahi karega — customer jab exact game batayega tabhi usi game ka link jayega (app naam jaise 1win bolne par exact game puchhega).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={addProofRow}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#0284C7] bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Game Proof
+          </button>
+        </div>
+
+        {proofLinks.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
+            Abhi koi game proof link add nahi hai. &ldquo;Add Game Proof&rdquo; par click karke game naam aur Telegram proof link save karein.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {proofLinks.map((row) => (
+              <div
+                key={row.id}
+                className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center p-3 rounded-lg border border-slate-200 bg-slate-50/50"
+              >
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={row.gameName}
+                  onChange={(e) => updateProofRow(row.id, { gameName: e.target.value })}
+                  placeholder="Exact Game Name"
+                  className="md:col-span-4 px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
+                />
+                <input
+                  type="url"
+                  maxLength={300}
+                  value={row.proofUrl}
+                  onChange={(e) => updateProofRow(row.id, { proofUrl: e.target.value })}
+                  placeholder="https://t.me/your_proof_channel"
+                  className="md:col-span-6 px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25 focus:border-[#0284C7]"
+                />
+                <div className="md:col-span-2 flex items-center justify-end gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={row.active}
+                      onChange={(e) => updateProofRow(row.id, { active: e.target.checked })}
+                      className="w-3.5 h-3.5 accent-[#0284C7]"
+                    />
+                    On
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => removeProofRow(row.id)}
+                    className="p-1.5 text-slate-500 hover:text-[#DC2626] hover:bg-red-50 rounded-md transition-colors"
+                    aria-label={`Remove ${row.gameName || 'proof link'}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <span className="text-xs text-slate-600">{proofStatus || ''}</span>
+          <button
+            type="button"
+            disabled={savingProofs}
+            onClick={() => void saveProofLinksLive()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0284C7] hover:bg-[#0369A1] rounded-lg transition-colors disabled:opacity-50"
+          >
+            <Check className="w-3.5 h-3.5" />
+            {savingProofs ? 'Saving...' : 'Save Proof Links Live'}
+          </button>
+        </div>
       </section>
 
       {/* Discount Policy */}

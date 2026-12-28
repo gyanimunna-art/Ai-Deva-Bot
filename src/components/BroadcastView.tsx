@@ -67,19 +67,26 @@ export function BroadcastView({ leads, ownerChatConfigured, onNotify }: Broadcas
     let all = 0;
     let approved = 0;
     let unpaid = 0;
+    let qr_unpaid = 0;
+    let proof_askers = 0;
+    let pending = 0;
     for (const lead of leads) {
       if (lead.channel !== 'telegram' || lead.isBlocked) continue;
       if (lead.blockedUntil && Date.parse(lead.blockedUntil) > Date.now()) continue;
       if (seen.has(lead.id)) continue;
       seen.add(lead.id);
       all += 1;
-      if (lead.status === 'approved' || Boolean(lead.approvedAt)) {
-        approved += 1;
-      } else {
-        unpaid += 1;
-      }
+      const isApp = lead.status === 'approved' || Boolean(lead.approvedAt);
+      const isPend = lead.status === 'payment_pending';
+      const askedQr = Boolean(lead.scannerSentAt) || lead.status === 'ready_to_buy';
+      const askedProof = Boolean(lead.lastProofRequestedAt);
+      if (isApp) approved += 1;
+      else unpaid += 1;
+      if (askedQr && !isApp && !isPend) qr_unpaid += 1;
+      if (askedProof && !isApp) proof_askers += 1;
+      if (isPend) pending += 1;
     }
-    return { all, approved, unpaid };
+    return { all, approved, unpaid, qr_unpaid, proof_askers, pending };
   }, [leads]);
 
   function handlePickImage(e: ChangeEvent<HTMLInputElement>) {
@@ -177,8 +184,11 @@ export function BroadcastView({ leads, ownerChatConfigured, onNotify }: Broadcas
               {(
                 [
                   { id: 'all', title: 'All Telegram Users', count: audienceCounts.all },
-                  { id: 'approved', title: 'Approved Buyers', count: audienceCounts.approved },
                   { id: 'unpaid', title: 'Unpaid / Inquiries', count: audienceCounts.unpaid },
+                  { id: 'qr_unpaid', title: 'QR Liya, Pay Nahi', count: audienceCounts.qr_unpaid },
+                  { id: 'proof_askers', title: 'Proof Maanga, Buy Nahi', count: audienceCounts.proof_askers },
+                  { id: 'pending', title: 'Pending Review', count: audienceCounts.pending },
+                  { id: 'approved', title: 'Approved Buyers', count: audienceCounts.approved },
                 ] as const
               ).map((item) => (
                 <button

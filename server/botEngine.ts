@@ -18,10 +18,16 @@ import type {
   BroadcastLog,
   ChatTurn,
   CustomerLead,
+  DailyAnalyticsBucket,
   DoubtCategory,
+  FraudLockEntry,
+  FraudLockRegistry,
+  GameProofLink,
   LeadStatus,
   LiveBotStatus,
+  OfferCode,
   PaymentApprovalRequest,
+  PendingProofFollowUp,
   TrainingSessionLog,
 } from '../src/types/bot.ts';
 
@@ -36,6 +42,23 @@ const BEHAVIOR_RULES_FILE = path.join(DATA_DIR, 'behavior-rules.json');
 const AWAITING_UTR_FILE = path.join(DATA_DIR, 'awaiting-utr.json');
 const BROADCASTS_FILE = path.join(DATA_DIR, 'broadcasts.json');
 const WEBHOOK_META_FILE = path.join(DATA_DIR, 'webhook-meta.json');
+const SUPPORT_ADMIN_FILE = path.join(DATA_DIR, 'support-admin.json');
+const PROOF_LINKS_FILE = path.join(DATA_DIR, 'proof-links.json');
+const AWAITING_PROOF_FILE = path.join(DATA_DIR, 'awaiting-proof-game.json');
+const FRAUD_REGISTRY_FILE = path.join(DATA_DIR, 'fraud-registry.json');
+const ANALYTICS_FILE = path.join(DATA_DIR, 'daily-analytics.json');
+const OFFERS_FILE = path.join(DATA_DIR, 'offer-codes.json');
+const PROOF_FOLLOWUPS_FILE = path.join(DATA_DIR, 'proof-followups.json');
+
+interface SupportAdminMeta {
+  username: string;
+  chatId: number | null;
+  updatedAt: string;
+}
+
+const PAYMENT_PROBLEM_ALERT_COOLDOWN_MS = 2 * 60 * 1000;
+const paymentProblemAlertCooldown = new Map<string, number>();
+const AWAITING_PROOF_TTL_MS = 30 * 60 * 1000;
 
 export const DEFAULT_BEHAVIOR_RULES: BotBehaviorRules = {
   singlePendingRequestOnly: true,
@@ -46,6 +69,13 @@ export const DEFAULT_BEHAVIOR_RULES: BotBehaviorRules = {
   antiTimepassGuard: true,
   qrFollowUpEnabled: true,
   qrFollowUpDelayMinutes: 30,
+  maintenanceMode: false,
+  maintenanceMessage:
+    'Bhai abhi booking aur server thode time ke liye maintenance / pause par hai. Jaldi wapas open hoga — thoda wait karo, jaise hi open hoga turant message kar dena.',
+  dailyReportEnabled: true,
+  dailyReportHourIst: 22,
+  proofFollowUpEnabled: true,
+  proofFollowUpDelayMinutes: 1.5,
   postApprovalHostingGuide:
     'Jab approved customer Hosting ya License Key ke baare me pooche: use bolo ki bhai app ke andar hi aapko saari detail milegi, aap app open karke dekho. Agar wo pooche ki "hosting ke baad bhi koi process hai kya?", to bilkul seedha "nahi koi process nahi hai" mat bolo — balki aise samjhao ki bhai abhi aapko sirf hosting par dhyan dena hai, aage ka kuch sochne ki zaroorat nahi hai; jaise hi aap hosting complete karoge aapka app khul jayega aur fir aap app ke andar sab kuch acche se dekh paoge.',
   postApprovalLicenseKeyGuide:
@@ -65,6 +95,9 @@ interface AwaitingUtrDraft {
   aiDetectedAmount?: string;
   aiPaymentDateTime?: string;
   aiPaymentApp?: string;
+  aiPaymentVerified?: boolean;
+  aiVerificationNote?: string;
+  imageHash?: string;
   customerNote: string;
   createdAt: string;
 }
@@ -82,6 +115,14 @@ let broadcastLogs: BroadcastLog[] = [];
 let behaviorRules: BotBehaviorRules = structuredClone(DEFAULT_BEHAVIOR_RULES);
 let awaitingUtrByLead: Record<string, AwaitingUtrDraft> = {};
 let webhookMeta: WebhookMeta = { enabled: false, url: '' };
+let supportAdminMeta: SupportAdminMeta = { username: '', chatId: null, updatedAt: '' };
+let gameProofLinks: GameProofLink[] = [];
+let awaitingGameForProofByLead: Record<string, string> = {};
+let fraudRegistry: FraudLockRegistry = { utrs: {}, imageHashes: {} };
+let dailyAnalyticsByDate: Record<string, DailyAnalyticsBucket> = {};
+let lastDailyReportSentDate = '';
+let offerCodes: OfferCode[] = [];
+let pendingProofFollowUps: Record<string, PendingProofFollowUp> = {};
 let lastSyncedAt: string | null = null;
 let customScannerMeta: { filename: string; mimeType: string } | null = null;
 
@@ -168,12 +209,68 @@ function loadRuntimeState() {
         webhookMeta = { enabled: Boolean(parsed.enabled), url: parsed.url };
       }
     }
+    if (fs.existsSync(SUPPORT_ADMIN_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SUPPORT_ADMIN_FILE, 'utf-8')) as Partial<SupportAdminMeta>;
+      if (parsed && typeof parsed === 'object') {
+        supportAdminMeta = {
+          username: typeof parsed.username === 'string' ? parsed.username : '',
+          chatId: typeof parsed.chatId === 'number' && Number.isFinite(parsed.chatId) ? parsed.chatId : null,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+        };
+      }
+    }
+    if (fs.existsSync(PROOF_LINKS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROOF_LINKS_FILE, 'utf-8')) as unknown;
+      if (Array.isArray(parsed)) {
+        gameProofLinks = sanitizeGameProofLinks(parsed);
+      }
+    }
+    if (fs.existsSync(AWAITING_PROOF_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(AWAITING_PROOF_FILE, 'utf-8')) as Record<string, string>;
+      if (parsed && typeof parsed === 'object') {
+        awaitingGameForProofByLead = parsed;
+      }
+    }
     if (fs.existsSync(AWAITING_UTR_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(AWAITING_UTR_FILE, 'utf-8')) as Record<
         string,
         AwaitingUtrDraft
       >;
       if (parsed && typeof parsed === 'object') awaitingUtrByLead = parsed;
+    }
+    if (fs.existsSync(FRAUD_REGISTRY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(FRAUD_REGISTRY_FILE, 'utf-8')) as Partial<FraudLockRegistry>;
+      if (parsed && typeof parsed === 'object') {
+        fraudRegistry = {
+          utrs: parsed.utrs && typeof parsed.utrs === 'object' ? parsed.utrs : {},
+          imageHashes: parsed.imageHashes && typeof parsed.imageHashes === 'object' ? parsed.imageHashes : {},
+        };
+      }
+    }
+    if (fs.existsSync(ANALYTICS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ANALYTICS_FILE, 'utf-8')) as {
+        buckets?: Record<string, DailyAnalyticsBucket>;
+        lastDailyReportSentDate?: string;
+      };
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.buckets && typeof parsed.buckets === 'object') {
+          dailyAnalyticsByDate = parsed.buckets;
+        }
+        if (typeof parsed.lastDailyReportSentDate === 'string') {
+          lastDailyReportSentDate = parsed.lastDailyReportSentDate;
+        }
+      }
+    }
+    if (fs.existsSync(OFFERS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(OFFERS_FILE, 'utf-8')) as unknown;
+      if (Array.isArray(parsed)) offerCodes = sanitizeOfferCodes(parsed);
+    }
+    if (fs.existsSync(PROOF_FOLLOWUPS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROOF_FOLLOWUPS_FILE, 'utf-8')) as Record<
+        string,
+        PendingProofFollowUp
+      >;
+      if (parsed && typeof parsed === 'object') pendingProofFollowUps = parsed;
     }
     if (fs.existsSync(SCANNER_META_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(SCANNER_META_FILE, 'utf-8')) as {
@@ -234,7 +331,17 @@ function buildRemoteStateSnapshot() {
     payments: paymentRequests.slice(0, 100),
     broadcasts: broadcastLogs.slice(0, 50),
     webhookMeta,
+    supportAdminMeta,
+    gameProofLinks,
+    awaitingGameForProofByLead,
     awaitingUtrByLead,
+    fraudRegistry,
+    dailyAnalytics: {
+      buckets: dailyAnalyticsByDate,
+      lastDailyReportSentDate,
+    },
+    offerCodes,
+    pendingProofFollowUps,
     adminCredential: getAdminCredentialSnapshot(),
   };
 }
@@ -328,9 +435,58 @@ export async function hydrateServerStateFromRemote(): Promise<boolean> {
         webhookMeta = { enabled: Boolean(snap.webhookMeta.enabled), url: snap.webhookMeta.url };
         persistJson(WEBHOOK_META_FILE, webhookMeta);
       }
+      if (snap.supportAdminMeta && typeof snap.supportAdminMeta === 'object') {
+        const sm = snap.supportAdminMeta as Partial<SupportAdminMeta>;
+        supportAdminMeta = {
+          username: typeof sm.username === 'string' ? sm.username : '',
+          chatId: typeof sm.chatId === 'number' && Number.isFinite(sm.chatId) ? sm.chatId : null,
+          updatedAt: typeof sm.updatedAt === 'string' ? sm.updatedAt : '',
+        };
+        persistJson(SUPPORT_ADMIN_FILE, supportAdminMeta);
+      }
+      if (Array.isArray(snap.gameProofLinks)) {
+        gameProofLinks = sanitizeGameProofLinks(snap.gameProofLinks);
+        persistJson(PROOF_LINKS_FILE, gameProofLinks);
+      }
+      if (snap.awaitingGameForProofByLead && typeof snap.awaitingGameForProofByLead === 'object') {
+        awaitingGameForProofByLead = snap.awaitingGameForProofByLead;
+        persistJson(AWAITING_PROOF_FILE, awaitingGameForProofByLead);
+      }
       if (snap.awaitingUtrByLead && typeof snap.awaitingUtrByLead === 'object') {
         awaitingUtrByLead = snap.awaitingUtrByLead;
         persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+      }
+      if (snap.fraudRegistry && typeof snap.fraudRegistry === 'object') {
+        const fr = snap.fraudRegistry as Partial<FraudLockRegistry>;
+        fraudRegistry = {
+          utrs: fr.utrs && typeof fr.utrs === 'object' ? fr.utrs : {},
+          imageHashes: fr.imageHashes && typeof fr.imageHashes === 'object' ? fr.imageHashes : {},
+        };
+        persistJson(FRAUD_REGISTRY_FILE, fraudRegistry);
+      }
+      if (snap.dailyAnalytics && typeof snap.dailyAnalytics === 'object') {
+        const da = snap.dailyAnalytics as {
+          buckets?: Record<string, DailyAnalyticsBucket>;
+          lastDailyReportSentDate?: string;
+        };
+        if (da.buckets && typeof da.buckets === 'object') {
+          dailyAnalyticsByDate = da.buckets;
+        }
+        if (typeof da.lastDailyReportSentDate === 'string') {
+          lastDailyReportSentDate = da.lastDailyReportSentDate;
+        }
+        persistJson(ANALYTICS_FILE, {
+          buckets: dailyAnalyticsByDate,
+          lastDailyReportSentDate,
+        });
+      }
+      if (Array.isArray(snap.offerCodes)) {
+        offerCodes = sanitizeOfferCodes(snap.offerCodes);
+        persistJson(OFFERS_FILE, offerCodes);
+      }
+      if (snap.pendingProofFollowUps && typeof snap.pendingProofFollowUps === 'object') {
+        pendingProofFollowUps = snap.pendingProofFollowUps as Record<string, PendingProofFollowUp>;
+        persistJson(PROOF_FOLLOWUPS_FILE, pendingProofFollowUps);
       }
       if (snap.adminCredential) {
         hydrateAdminCredentialFromRemote(snap.adminCredential);
@@ -354,6 +510,8 @@ export function exportFullBotBackup() {
     syncedAt: lastSyncedAt,
     config: activeConfig,
     behaviorRules,
+    gameProofLinks,
+    offerCodes,
     customScannerDataUrl: getCustomScannerDataUrl(),
     webhookUrl: webhookMeta.url || '',
   };
@@ -362,6 +520,8 @@ export function exportFullBotBackup() {
 export function restoreFullBotBackup(input: {
   config?: BotConfigPayload | null;
   behaviorRules?: Partial<BotBehaviorRules> | null;
+  gameProofLinks?: unknown;
+  offerCodes?: unknown;
   customScannerDataUrl?: string | null;
 }) {
   if (input.config?.profile && Array.isArray(input.config.plans) && Array.isArray(input.config.doubts)) {
@@ -370,12 +530,20 @@ export function restoreFullBotBackup(input: {
   if (input.behaviorRules && typeof input.behaviorRules === 'object') {
     setBotBehaviorRules(input.behaviorRules);
   }
+  if (Array.isArray(input.gameProofLinks)) {
+    setGameProofLinks(input.gameProofLinks);
+  }
+  if (Array.isArray(input.offerCodes)) {
+    setOfferCodes(input.offerCodes);
+  }
   if (typeof input.customScannerDataUrl === 'string' && input.customScannerDataUrl.startsWith('data:image/')) {
     saveCustomScannerImage(input.customScannerDataUrl);
   }
   return {
     config: activeConfig,
     behaviorRules,
+    gameProofLinks,
+    offerCodes,
     hasCustomScanner: Boolean(customScannerMeta),
     syncedAt: lastSyncedAt,
   };
@@ -462,15 +630,1086 @@ export function clearCompletedPaymentHistory(): {
   return { removedCount, payments: paymentRequests };
 }
 
+const KNOWN_PLATFORM_APPS: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /\b1\s*win\b/i, label: '1win' },
+  { pattern: /\b1\s*x\s*bet\b/i, label: '1xBet' },
+  { pattern: /\bstake\b/i, label: 'Stake' },
+  { pattern: /\bbc\.?\s*game\b/i, label: 'BC.Game' },
+  { pattern: /\bparimatch\b/i, label: 'Parimatch' },
+  { pattern: /\bmostbet\b/i, label: 'Mostbet' },
+  { pattern: /\bmelbet\b/i, label: 'Melbet' },
+  { pattern: /\b4\s*ra\s*bet\b/i, label: '4rabet' },
+  { pattern: /\bmegapari\b/i, label: 'Megapari' },
+  { pattern: /\bpin[\s-]*up\b/i, label: 'Pin-Up' },
+  { pattern: /\blinebet\b/i, label: 'Linebet' },
+  { pattern: /\bbetway\b/i, label: 'Betway' },
+  { pattern: /\bbluechip\b/i, label: 'Bluechip' },
+  { pattern: /\bfairplay\b/i, label: 'Fairplay' },
+  { pattern: /\blotus\s*365\b/i, label: 'Lotus365' },
+  { pattern: /\bdaman(?:\s*games?)?\b/i, label: 'Daman' },
+  { pattern: /\btiranga\b/i, label: 'Tiranga' },
+  { pattern: /\b91\s*club\b/i, label: '91Club' },
+  { pattern: /\bbdg(?:\s*win|\s*game)?\b/i, label: 'BDG' },
+  { pattern: /\bok\s*win\b/i, label: 'OKWin' },
+  { pattern: /\bjalwa(?:\s*games?)?\b/i, label: 'Jalwa' },
+  { pattern: /\b55\s*club\b/i, label: '55Club' },
+  { pattern: /\b82\s*lottery\b/i, label: '82Lottery' },
+  { pattern: /\bdiu\s*win\b/i, label: 'Diuwin' },
+  { pattern: /\btc\s*lottery\b/i, label: 'TC Lottery' },
+  { pattern: /\bbig\s*mumbai\b/i, label: 'Big Mumbai' },
+  { pattern: /\braja\s*games?\b/i, label: 'Raja Games' },
+  { pattern: /\bgoa\s*games?\b/i, label: 'Goa Games' },
+  { pattern: /\bsikkim(?:\s*game)?\b/i, label: 'Sikkim' },
+  { pattern: /\bdream\s*99\b/i, label: 'Dream99' },
+  { pattern: /\btashan\b/i, label: 'Tashan' },
+  { pattern: /\bkhelo\s*24\b/i, label: 'Khelo24' },
+  { pattern: /\bjungli\s*win\b/i, label: 'JungliWin' },
+  { pattern: /\bwinzo\b/i, label: 'WinZO' },
+  { pattern: /\brummy\s*circle\b/i, label: 'RummyCircle' },
+  { pattern: /\bzupee\b/i, label: 'Zupee' },
+  { pattern: /\bjeetwin\b/i, label: 'JeetWin' },
+  { pattern: /\bcricbaba\b/i, label: 'Cricbaba' },
+  { pattern: /\bbaji(?:\s*live)?\b/i, label: 'Baji' },
+];
+
+function sanitizeProofUrl(raw: unknown): string {
+  const s = String(raw ?? '').trim().slice(0, 300);
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function normalizeGameKey(raw: string): string {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function sanitizeGameProofLinks(raw: unknown): GameProofLink[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GameProofLink[] = [];
+  for (let i = 0; i < raw.length && out.length < 500; i += 1) {
+    const item = (raw[i] ?? {}) as Partial<GameProofLink>;
+    const gameName = String(item.gameName ?? '').trim().slice(0, 60);
+    const proofUrl = sanitizeProofUrl(item.proofUrl);
+    const key = normalizeGameKey(gameName);
+    if (!gameName || !key || !proofUrl || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id:
+        typeof item.id === 'string' && /^[a-zA-Z0-9_-]{3,64}$/.test(item.id)
+          ? item.id
+          : `proof_${Date.now()}_${i}`,
+      gameName,
+      proofUrl,
+      active: item.active !== false,
+    });
+  }
+  return out;
+}
+
+export function getGameProofLinks(): GameProofLink[] {
+  return gameProofLinks;
+}
+
+export function setGameProofLinks(raw: unknown): GameProofLink[] {
+  gameProofLinks = sanitizeGameProofLinks(raw);
+  persistJson(PROOF_LINKS_FILE, gameProofLinks);
+  return gameProofLinks;
+}
+
+export function findMentionedPlatforms(text: string): string[] {
+  const clean = String(text ?? '');
+  const hits: string[] = [];
+  for (const app of KNOWN_PLATFORM_APPS) {
+    if (app.pattern.test(clean) && !hits.includes(app.label)) {
+      hits.push(app.label);
+    }
+  }
+  return hits;
+}
+
+function findMatchedProofLinksInText(
+  text: string,
+  links: GameProofLink[] = gameProofLinks,
+): GameProofLink[] {
+  const normalizedText = normalizeGameKey(text);
+  if (!normalizedText) return [];
+  const activeLinks = links
+    .filter((l) => l.active && l.gameName.trim() && l.proofUrl.trim())
+    .sort((a, b) => b.gameName.length - a.gameName.length);
+
+  const matched: GameProofLink[] = [];
+  const consumedSpans: Array<[number, number]> = [];
+  for (const link of activeLinks) {
+    const key = normalizeGameKey(link.gameName);
+    if (!key) continue;
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegexLiteral(key)}(?![a-z0-9])`, 'i');
+    const m = re.exec(normalizedText);
+    if (!m || m.index === undefined) continue;
+    const start = m.index;
+    const end = start + m[0].length;
+    const overlaps = consumedSpans.some(([s, e]) => !(end <= s || start >= e));
+    if (overlaps) continue;
+    consumedSpans.push([start, end]);
+    matched.push(link);
+  }
+  return matched;
+}
+
+export function isProofRequestMessage(text: string): boolean {
+  const clean = String(text ?? '').trim();
+  if (!clean) return false;
+  // Ignore customer saying they sent payment proof / screenshot
+  if (
+    /\b(payment|pay|upi|utr|transfer)\s*(ka|ki)?\s*(proof|screenshot|ss)\b/i.test(clean) &&
+    /\b(bhej|sent|de\s*diya|kar\s*diya|ye\s*raha|le\s*lo|check)\b/i.test(clean)
+  ) {
+    return false;
+  }
+  return /\b(proof|proff|pruf|prooff|live\s*proof|win(?:ning)?\s*proof|result\s*(?:dikhao|bhejo|do|channel)|proof\s*(?:do|de\s*do|dikhao|bhejo|chahiye|link|channel|hai))\b/i.test(
+    clean,
+  );
+}
+
+function clearAwaitingProofState(leadId: string) {
+  if (awaitingGameForProofByLead[leadId]) {
+    delete awaitingGameForProofByLead[leadId];
+    persistJson(AWAITING_PROOF_FILE, awaitingGameForProofByLead);
+  }
+}
+
+function setAwaitingProofState(leadId: string) {
+  awaitingGameForProofByLead[leadId] = new Date().toISOString();
+  persistJson(AWAITING_PROOF_FILE, awaitingGameForProofByLead);
+}
+
+function isAwaitingProofActive(leadId: string): boolean {
+  const ts = awaitingGameForProofByLead[leadId];
+  if (!ts) return false;
+  const age = Date.now() - new Date(ts).getTime();
+  if (!Number.isFinite(age) || age > AWAITING_PROOF_TTL_MS) {
+    clearAwaitingProofState(leadId);
+    return false;
+  }
+  return true;
+}
+
+export function tryResolveGameProofLinkRequest(params: {
+  leadId: string;
+  message: string;
+  history?: Array<{ role: 'customer' | 'bot'; text: string }>;
+  cfg?: BotConfigPayload;
+  links?: GameProofLink[];
+}): {
+  handled: boolean;
+  action?:
+    | 'ask_game_name'
+    | 'clarify_app_vs_game'
+    | 'clarify_multiple_games'
+    | 'delivered_proof'
+    | 'proof_not_available';
+  reply?: string;
+  matchedGame?: string;
+  proofUrl?: string;
+} {
+  const { leadId, message, history = [], cfg = activeConfig, links = gameProofLinks } = params;
+  const cleanMsg = String(message ?? '').trim();
+  if (!cleanMsg) return { handled: false };
+
+  const askingProofNow = isProofRequestMessage(cleanMsg);
+  const awaitingGame = isAwaitingProofActive(leadId);
+  if (!askingProofNow && !awaitingGame) {
+    return { handled: false };
+  }
+
+  // Extract explicit matches from current message FIRST
+  const msgMatchedLinks = findMatchedProofLinksInText(cleanMsg, links);
+  const msgKnownGames = findMentionedGames(cleanMsg);
+  const msgPlatforms = findMentionedPlatforms(cleanMsg);
+
+  // If user was awaiting game selection but switched to an unrelated topic (price/qr/payment/greeting), release cleanly
+  if (
+    !askingProofNow &&
+    awaitingGame &&
+    msgMatchedLinks.length === 0 &&
+    msgKnownGames.length === 0 &&
+    msgPlatforms.length === 0 &&
+    /\b(price|rate|plan|kitna|qr|scanner|upi|pay|payment|discount|kam|buy|lena|hi|hello|hey|bye|thanks|shukriya|chhod|chhodo|rehne\s*do)\b/i.test(
+      cleanMsg,
+    )
+  ) {
+    clearAwaitingProofState(leadId);
+    return { handled: false };
+  }
+
+  // Ambiguous: customer named 2+ different saved games at once -> never guess!
+  if (msgMatchedLinks.length > 1) {
+    setAwaitingProofState(leadId);
+    return {
+      handled: true,
+      action: 'clarify_multiple_games',
+      reply:
+        'Bhai ek time par ek hi exact game ka naam batao jiska proof aapko dekhna hai, taaki main aapko bilkul sahi proof link bhej sakoon.',
+    };
+  }
+
+  // Exact single match in current message -> DELIVER ONLY THAT LINK!
+  if (msgMatchedLinks.length === 1) {
+    const matched = msgMatchedLinks[0];
+    clearAwaitingProofState(leadId);
+    return {
+      handled: true,
+      action: 'delivered_proof',
+      matchedGame: matched.gameName,
+      proofUrl: matched.proofUrl,
+      reply: `Bhai ye raha ${matched.gameName} ka proof channel link:\n${matched.proofUrl}\n\nCheck kar lo — lena ho to batao.`,
+    };
+  }
+
+  // Customer named a known game in current message that is NOT saved in admin proof links -> NEVER send another game's link!
+  if (msgKnownGames.length > 0) {
+    clearAwaitingProofState(leadId);
+    const ownerHandle = formatOwnerContactHandle(cfg);
+    return {
+      handled: true,
+      action: 'proof_not_available',
+      reply: `Bhai abhi is game ka proof link yahan available nahi hai. Kripya exact game naam confirm karne ke liye ya proof ke liye mere owner se contact kar lo: ${ownerHandle}`,
+    };
+  }
+
+  // Customer mentioned an APPLICATION / PLATFORM ONLY (e.g., "1win", "stake", "daman") without exact game name!
+  if (msgPlatforms.length > 0) {
+    setAwaitingProofState(leadId);
+    const appLabel = msgPlatforms[0];
+    return {
+      handled: true,
+      action: 'clarify_app_vs_game',
+      reply: `Bhai ${appLabel} ek application hai. Tum mujhe exact game ka naam batao jo game tum khelte ho, tabhi main aapko sahi game ka proof link bhej paunga.`,
+    };
+  }
+
+  // If customer explicitly asked for proof NOW ("proof do") without naming a game, check recent customer history
+  if (askingProofNow) {
+    const recentCustomerText = history
+      .filter((h) => h.role === 'customer')
+      .slice(-6)
+      .map((h) => h.text)
+      .join(' ');
+    const histMatchedLinks = findMatchedProofLinksInText(recentCustomerText, links);
+    const histKnownGames = findMentionedGames(recentCustomerText);
+    const histPlatforms = findMentionedPlatforms(recentCustomerText);
+
+    if (histMatchedLinks.length === 1) {
+      const matched = histMatchedLinks[0];
+      clearAwaitingProofState(leadId);
+      return {
+        handled: true,
+        action: 'delivered_proof',
+        matchedGame: matched.gameName,
+        proofUrl: matched.proofUrl,
+        reply: `Bhai ye raha ${matched.gameName} ka proof channel link:\n${matched.proofUrl}\n\nCheck kar lo — lena ho to batao.`,
+      };
+    }
+    if (histMatchedLinks.length > 1) {
+      setAwaitingProofState(leadId);
+      return {
+        handled: true,
+        action: 'clarify_multiple_games',
+        reply:
+          'Bhai aapko kaun se game ka proof dekhna hai? Ek exact game ka naam batao, phir main aapko usi ka proof link bhej dunga.',
+      };
+    }
+    if (histKnownGames.length > 0) {
+      clearAwaitingProofState(leadId);
+      const ownerHandle = formatOwnerContactHandle(cfg);
+      return {
+        handled: true,
+        action: 'proof_not_available',
+        reply: `Bhai abhi is game ka proof link yahan available nahi hai. Kripya exact game naam confirm karne ke liye ya proof ke liye mere owner se contact kar lo: ${ownerHandle}`,
+      };
+    }
+    if (histPlatforms.length > 0) {
+      setAwaitingProofState(leadId);
+      const appLabel = histPlatforms[0];
+      return {
+        handled: true,
+        action: 'clarify_app_vs_game',
+        reply: `Bhai ${appLabel} ek application hai. Tum mujhe exact game ka naam batao jo game tum khelte ho, tabhi main aapko sahi game ka proof link bhej paunga.`,
+      };
+    }
+
+    // No game or app mentioned anywhere -> ask which exact game (NO game name revealed!)
+    setAwaitingProofState(leadId);
+    return {
+      handled: true,
+      action: 'ask_game_name',
+      reply:
+        'Bhai aapko kaun se game ka proof dekhna hai? Exact game ka naam batao, phir main aapko usi game ka proof link bhej dunga.',
+    };
+  }
+
+  // Customer is in awaitingGameForProof mode and sent a short custom game name not found in admin proof links
+  const wordCount = cleanMsg.split(/\s+/).filter(Boolean).length;
+  if (awaitingGame && wordCount <= 5) {
+    clearAwaitingProofState(leadId);
+    const ownerHandle = formatOwnerContactHandle(cfg);
+    return {
+      handled: true,
+      action: 'proof_not_available',
+      reply: `Bhai abhi is game ka proof link yahan available nahi hai. Agar aap kisi specific app (jaise application ka naam) bol rahe ho to exact game ka naam batao, warna proof ke liye owner (${ownerHandle}) se contact kar lo.`,
+    };
+  }
+
+  return { handled: false };
+}
+
+// ============================================================================
+// #1 Duplicate UTR & Screenshot Hash Fraud Lock
+// ============================================================================
+
+function normalizeUtrKey(utr?: string | null): string {
+  return String(utr ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+export function computeImageSha256(imageBuffer?: Buffer | null, screenshotUrl?: string): string {
+  try {
+    if (imageBuffer && imageBuffer.byteLength > 0) {
+      return crypto.createHash('sha256').update(imageBuffer).digest('hex');
+    }
+    const raw = String(screenshotUrl ?? '').trim();
+    const match = /^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(raw);
+    if (match) {
+      return crypto.createHash('sha256').update(Buffer.from(match[1], 'base64')).digest('hex');
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function backfillFraudRegistryFromPayments() {
+  let changed = false;
+  for (const r of paymentRequests) {
+    if (r.status === 'rejected') continue;
+    const key = normalizeUtrKey(r.utrNumber);
+    if (key.length >= 8 && !fraudRegistry.utrs[key]) {
+      fraudRegistry.utrs[key] = {
+        firstLeadId: r.leadId,
+        customerName: r.customerName,
+        requestId: r.id,
+        status: r.status,
+        recordedAt: r.createdAt || new Date().toISOString(),
+      };
+      changed = true;
+    }
+  }
+  if (changed) {
+    persistJson(FRAUD_REGISTRY_FILE, fraudRegistry);
+  }
+}
+
+function recordFraudArtifact(params: {
+  utr?: string;
+  imageHash?: string;
+  leadId: string;
+  customerName: string;
+  requestId: string;
+  status: string;
+}) {
+  let changed = false;
+  const now = new Date().toISOString();
+  const utrKey = normalizeUtrKey(params.utr);
+  if (utrKey.length >= 8) {
+    fraudRegistry.utrs[utrKey] = {
+      firstLeadId: params.leadId,
+      customerName: params.customerName.slice(0, 80),
+      requestId: params.requestId,
+      status: params.status,
+      recordedAt: now,
+    };
+    // Cap registry at 5000 entries
+    const utrKeys = Object.keys(fraudRegistry.utrs);
+    if (utrKeys.length > 5000) {
+      for (const k of utrKeys.slice(0, utrKeys.length - 5000)) delete fraudRegistry.utrs[k];
+    }
+    changed = true;
+  }
+  const hashKey = String(params.imageHash ?? '').trim().toLowerCase();
+  if (/^[a-f0-9]{64}$/.test(hashKey)) {
+    fraudRegistry.imageHashes[hashKey] = {
+      firstLeadId: params.leadId,
+      customerName: params.customerName.slice(0, 80),
+      requestId: params.requestId,
+      status: params.status,
+      recordedAt: now,
+    };
+    const hashKeys = Object.keys(fraudRegistry.imageHashes);
+    if (hashKeys.length > 5000) {
+      for (const k of hashKeys.slice(0, hashKeys.length - 5000)) delete fraudRegistry.imageHashes[k];
+    }
+    changed = true;
+  }
+  if (changed) {
+    persistJson(FRAUD_REGISTRY_FILE, fraudRegistry);
+  }
+}
+
+export interface DuplicateFraudMatch {
+  type: 'utr' | 'screenshot';
+  matchValue: string;
+  entry: FraudLockEntry;
+}
+
+export function findDuplicateFraudMatch(params: {
+  utr?: string;
+  imageHash?: string;
+  currentLeadId: string;
+}): DuplicateFraudMatch | null {
+  const utrKey = normalizeUtrKey(params.utr);
+  if (utrKey.length >= 8) {
+    // Check live payment requests first (approved or pending)
+    const liveReq = paymentRequests.find(
+      (r) => r.status !== 'rejected' && normalizeUtrKey(r.utrNumber) === utrKey,
+    );
+    if (liveReq) {
+      return {
+        type: 'utr',
+        matchValue: utrKey,
+        entry: {
+          firstLeadId: liveReq.leadId,
+          customerName: liveReq.customerName,
+          requestId: liveReq.id,
+          status: liveReq.status,
+          recordedAt: liveReq.createdAt,
+        },
+      };
+    }
+    const stored = fraudRegistry.utrs[utrKey];
+    if (stored && (stored.status !== 'rejected' || stored.firstLeadId !== params.currentLeadId)) {
+      return { type: 'utr', matchValue: utrKey, entry: stored };
+    }
+  }
+
+  const hashKey = String(params.imageHash ?? '').trim().toLowerCase();
+  if (/^[a-f0-9]{64}$/.test(hashKey)) {
+    const storedHash = fraudRegistry.imageHashes[hashKey];
+    if (
+      storedHash &&
+      (storedHash.status !== 'rejected' || storedHash.firstLeadId !== params.currentLeadId)
+    ) {
+      return { type: 'screenshot', matchValue: hashKey.slice(0, 12), entry: storedHash };
+    }
+  }
+  return null;
+}
+
+export function getFraudLockStats() {
+  return {
+    trackedUtrs: Object.keys(fraudRegistry.utrs).length,
+    trackedImageHashes: Object.keys(fraudRegistry.imageHashes).length,
+  };
+}
+
+// ============================================================================
+// #5 Daily Sales & Analytics Report (IST)
+// ============================================================================
+
+function getOrCreateDailyBucket(dateIst: string = getIstDateKey()): DailyAnalyticsBucket {
+  if (!dailyAnalyticsByDate[dateIst]) {
+    dailyAnalyticsByDate[dateIst] = {
+      dateIst,
+      newCustomers: 0,
+      totalMessages: 0,
+      proofRequestsCount: 0,
+      proofGames: {},
+      approvedPayments: 0,
+      rejectedPayments: 0,
+      pendingSubmitted: 0,
+      revenueInr: 0,
+      duplicateFraudBlocked: 0,
+      failedPaymentsForwarded: 0,
+      proofFollowUpsSent: 0,
+    };
+  }
+  return dailyAnalyticsByDate[dateIst];
+}
+
+function pruneAnalyticsBuckets() {
+  const keys = Object.keys(dailyAnalyticsByDate).sort();
+  if (keys.length > 35) {
+    for (const k of keys.slice(0, keys.length - 35)) delete dailyAnalyticsByDate[k];
+  }
+}
+
+export function recordAnalyticsEvent(
+  event:
+    | 'new_customer'
+    | 'message'
+    | 'proof_delivered'
+    | 'proof_followup_sent'
+    | 'payment_submitted'
+    | 'payment_approved'
+    | 'payment_rejected'
+    | 'fraud_blocked'
+    | 'failed_forwarded',
+  opts?: { gameName?: string; amountInr?: number | null },
+) {
+  const bucket = getOrCreateDailyBucket();
+  if (event === 'new_customer') bucket.newCustomers += 1;
+  else if (event === 'message') bucket.totalMessages += 1;
+  else if (event === 'proof_delivered') {
+    bucket.proofRequestsCount += 1;
+    const g = String(opts?.gameName ?? '').trim().slice(0, 60);
+    if (g) bucket.proofGames[g] = (bucket.proofGames[g] ?? 0) + 1;
+  } else if (event === 'proof_followup_sent') bucket.proofFollowUpsSent += 1;
+  else if (event === 'payment_submitted') bucket.pendingSubmitted += 1;
+  else if (event === 'payment_approved') {
+    bucket.approvedPayments += 1;
+    if (typeof opts?.amountInr === 'number' && Number.isFinite(opts.amountInr) && opts.amountInr > 0) {
+      bucket.revenueInr += Math.round(opts.amountInr);
+    }
+  } else if (event === 'payment_rejected') bucket.rejectedPayments += 1;
+  else if (event === 'fraud_blocked') bucket.duplicateFraudBlocked += 1;
+  else if (event === 'failed_forwarded') bucket.failedPaymentsForwarded += 1;
+  pruneAnalyticsBuckets();
+  persistJson(ANALYTICS_FILE, {
+    buckets: dailyAnalyticsByDate,
+    lastDailyReportSentDate,
+  });
+}
+
+function getSortedTopGames(gamesMap: Record<string, number>, limit = 5) {
+  return Object.entries(gamesMap)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([gameName, count]) => ({ gameName, count }));
+}
+
+export function getDailyAnalyticsSummary() {
+  const todayIst = getIstDateKey();
+  const today = { ...getOrCreateDailyBucket(todayIst) };
+  const keys = Object.keys(dailyAnalyticsByDate).sort().slice(-7);
+  const last7Days = keys.map((k) => dailyAnalyticsByDate[k]);
+  const games7d: Record<string, number> = {};
+  let revenue7d = 0;
+  let approved7d = 0;
+  let fraud7d = 0;
+  for (const b of last7Days) {
+    revenue7d += b.revenueInr || 0;
+    approved7d += b.approvedPayments || 0;
+    fraud7d += b.duplicateFraudBlocked || 0;
+    for (const [g, cnt] of Object.entries(b.proofGames || {})) {
+      games7d[g] = (games7d[g] ?? 0) + cnt;
+    }
+  }
+  return {
+    today,
+    last7Days,
+    totals7d: {
+      revenueInr: revenue7d,
+      approvedPayments: approved7d,
+      duplicateFraudBlocked: fraud7d,
+    },
+    topGamesToday: getSortedTopGames(today.proofGames || {}, 5),
+    topGames7d: getSortedTopGames(games7d, 5),
+    pendingPaymentsCount: paymentRequests.filter((r) => r.status === 'pending').length,
+    totalCustomersCount: activeLeads.length,
+    permanentlyBannedCount: activeLeads.filter((l) => Boolean(l.isBlocked)).length,
+    activeOffersCount: offerCodes.filter((o) => isOfferCurrentlyValid(o)).length,
+    pendingProofFollowUpsCount: Object.values(pendingProofFollowUps).filter(
+      (f) => !f.sent && !f.cancelled,
+    ).length,
+    fraudLock: getFraudLockStats(),
+    lastDailyReportSentDate,
+  };
+}
+
+export function formatDailyReportTelegramText(bucket: DailyAnalyticsBucket): string {
+  const topGames = getSortedTopGames(bucket.proofGames || {}, 5);
+  const topGamesText = topGames.length
+    ? topGames.map((g, idx) => `  ${idx + 1}. ${g.gameName} — ${g.count} baar`).join('\n')
+    : '  Aaj koi proof request nahi aayi';
+  const pendingNow = paymentRequests.filter((r) => r.status === 'pending').length;
+  return [
+    `DAILY SALES & BOT REPORT (${bucket.dateIst} IST)`,
+    `────────────────────────`,
+    `Naye Customers: ${bucket.newCustomers}`,
+    `Total Messages: ${bucket.totalMessages}`,
+    `Approved Payments: ${bucket.approvedPayments}`,
+    `Rejected Payments: ${bucket.rejectedPayments}`,
+    `Pending Abhi: ${pendingNow}`,
+    `Total Kamai (Approved): ₹${bucket.revenueInr}`,
+    `Duplicate Fraud Blocked: ${bucket.duplicateFraudBlocked}`,
+    `Failed Payment Alerts: ${bucket.failedPaymentsForwarded}`,
+    `Proof Links Bheje: ${bucket.proofRequestsCount}`,
+    `Proof Follow-Ups Sent: ${bucket.proofFollowUpsSent}`,
+    `\nTop Proof Games:`,
+    topGamesText,
+  ].join('\n');
+}
+
+export async function sendDailySalesReportToOwner(force = true): Promise<{
+  sent: boolean;
+  dateIst: string;
+  reportText: string;
+}> {
+  const todayIst = getIstDateKey();
+  const bucket = getOrCreateDailyBucket(todayIst);
+  const reportText = formatDailyReportTelegramText(bucket);
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const ownerId = Number(process.env.OWNER_TELEGRAM_CHAT_ID?.trim() || '0');
+  if (!token || !ownerId) {
+    if (force) {
+      throw new Error('TELEGRAM_BOT_TOKEN ya OWNER_TELEGRAM_CHAT_ID configured nahi hai.');
+    }
+    return { sent: false, dateIst: todayIst, reportText };
+  }
+  if (!force && lastDailyReportSentDate === todayIst) {
+    return { sent: false, dateIst: todayIst, reportText };
+  }
+  await callTelegramApi(token, 'sendMessage', {
+    chat_id: ownerId,
+    text: reportText,
+  });
+  lastDailyReportSentDate = todayIst;
+  persistJson(ANALYTICS_FILE, {
+    buckets: dailyAnalyticsByDate,
+    lastDailyReportSentDate,
+  });
+  return { sent: true, dateIst: todayIst, reportText };
+}
+
+async function maybeSendScheduledDailyReport() {
+  if (behaviorRules.dailyReportEnabled === false) return;
+  const now = new Date();
+  const hourStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    hour12: false,
+  }).format(now);
+  const istHour = Number(hourStr);
+  const targetHour =
+    typeof behaviorRules.dailyReportHourIst === 'number'
+      ? Math.max(0, Math.min(23, Math.trunc(behaviorRules.dailyReportHourIst)))
+      : 22;
+  const todayIst = getIstDateKey(now);
+  if (istHour === targetHour && lastDailyReportSentDate !== todayIst) {
+    await sendDailySalesReportToOwner(false).catch(() => {});
+  }
+}
+
+// ============================================================================
+// #8 Offer / Discount Codes Manager
+// ============================================================================
+
+function sanitizeOfferCodes(raw: unknown): OfferCode[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OfferCode[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<OfferCode>;
+    const code = String(obj.code ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '')
+      .slice(0, 24);
+    const discountInr = Math.round(Number(obj.discountInr ?? 0));
+    if (!code || code.length < 3 || seen.has(code)) continue;
+    if (!Number.isFinite(discountInr) || discountInr <= 0 || discountInr > 400) continue;
+    seen.add(code);
+    const maxUses = Math.max(0, Math.min(10000, Math.round(Number(obj.maxUses ?? 0) || 0)));
+    const usedCount = Math.max(0, Math.round(Number(obj.usedCount ?? 0) || 0));
+    const expiresAt = String(obj.expiresAt ?? '').trim().slice(0, 20);
+    out.push({
+      id: String(obj.id || `offer_${Date.now()}_${out.length}`).slice(0, 64),
+      code,
+      discountInr,
+      maxUses,
+      usedCount,
+      expiresAt,
+      active: obj.active !== false,
+      note: String(obj.note ?? '').trim().slice(0, 120),
+      createdAt: String(obj.createdAt || new Date().toISOString()),
+    });
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function isOfferCurrentlyValid(offer: OfferCode): boolean {
+  if (!offer.active) return false;
+  if (offer.maxUses > 0 && offer.usedCount >= offer.maxUses) return false;
+  if (offer.expiresAt) {
+    const todayIst = getIstDateKey();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(offer.expiresAt) && offer.expiresAt < todayIst) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function getOfferCodes(): OfferCode[] {
+  return offerCodes;
+}
+
+export function setOfferCodes(raw: unknown): OfferCode[] {
+  offerCodes = sanitizeOfferCodes(raw);
+  persistJson(OFFERS_FILE, offerCodes);
+  return offerCodes;
+}
+
+export function tryApplyOfferCodeFromMessage(
+  leadId: string,
+  messageText: string,
+): { applied: boolean; offer?: OfferCode; replyText?: string } {
+  if (!offerCodes.length) return { applied: false };
+  const upperMsg = String(messageText ?? '').toUpperCase();
+  if (!upperMsg) return { applied: false };
+  // Only check explicit tokens (never accidentally trigger on short common words)
+  const tokens = new Set(upperMsg.split(/[^A-Z0-9_-]+/).filter((t) => t.length >= 3));
+  const matched = offerCodes.find((o) => tokens.has(o.code));
+  if (!matched) return { applied: false };
+  if (!isOfferCurrentlyValid(matched)) {
+    return {
+      applied: true,
+      replyText: `Bhai ${matched.code} offer code ab expire ho chuka hai ya iski limit full ho gayi hai. Normal plan prices par payment kar sakte ho.`,
+    };
+  }
+  const lead = getLeadById(leadId);
+  if (lead) {
+    lead.appliedOfferCode = matched.code;
+    lead.appliedDiscountInr = matched.discountInr;
+    lead.updatedAt = new Date().toISOString();
+    persistJson(LEADS_FILE, activeLeads);
+  }
+  const samplePrices = STRICT_ALLOWED_PAYMENT_AMOUNTS.filter((p) => p > matched.discountInr)
+    .map((p) => `₹${p}→₹${p - matched.discountInr}`)
+    .join(', ');
+  return {
+    applied: true,
+    offer: matched,
+    replyText: `Badhai ho bhai! Offer code ${matched.code} apply ho gaya — ₹${matched.discountInr} discount mil jayega (${samplePrices}). Jab lena ho QR/Pay Now maang lo aur exact discounted amount ka screenshot bhej dena.`,
+  };
+}
+
+function getAllowedOfferAmountsForLead(leadId: string): number[] {
+  const lead = getLeadById(leadId);
+  if (!lead?.appliedOfferCode || !lead.appliedDiscountInr) return [];
+  const offer = offerCodes.find((o) => o.code === lead.appliedOfferCode);
+  if (!offer || !isOfferCurrentlyValid(offer)) return [];
+  return STRICT_ALLOWED_PAYMENT_AMOUNTS.map((amt) => amt - offer.discountInr).filter((v) => v > 0);
+}
+
+// ============================================================================
+// Post-Proof Delivery Auto Follow-Up (1–2 minutes after proof link delivered!)
+// ============================================================================
+
+const PROOF_FOLLOWUP_TEMPLATES = [
+  (game: string) =>
+    `Bhai kya hua? ${game} ka proof dekha ya nahi? Aapne kuch bataya nahi — agar pasand aaya ho to plan batao, ya koi doubt ho to seedha pooch lo.`,
+  (game: string) =>
+    `Haan bhai, ${game} ka proof mila tha na? Dekh liya kya? Agar lena ho ya koi sawaal ho to message karo, main yahin hu.`,
+  (game: string) =>
+    `Bhai ${game} ka proof send kiya tha par aapka reply nahi aaya. Check kiya aapne? Batana agar start karna ho to main turant process kara dunga.`,
+];
+
+export function scheduleProofFollowUp(params: {
+  leadId: string;
+  telegramChatId: number | null;
+  channel: 'telegram' | 'simulator';
+  customerName: string;
+  gameName: string;
+}) {
+  if (behaviorRules.proofFollowUpEnabled === false) return;
+  if (behaviorRules.maintenanceMode) return;
+  const delayMin =
+    typeof behaviorRules.proofFollowUpDelayMinutes === 'number' &&
+    Number.isFinite(behaviorRules.proofFollowUpDelayMinutes)
+      ? Math.max(1, Math.min(10, behaviorRules.proofFollowUpDelayMinutes))
+      : 1.5;
+  const now = new Date().toISOString();
+  pendingProofFollowUps[params.leadId] = {
+    leadId: params.leadId,
+    telegramChatId: params.telegramChatId,
+    channel: params.channel,
+    customerName: params.customerName.slice(0, 80),
+    gameName: params.gameName.slice(0, 60),
+    proofDeliveredAt: now,
+    dueAtMs: Date.now() + Math.round(delayMin * 60_000),
+    sent: false,
+    cancelled: false,
+  };
+  const lead = getLeadById(params.leadId);
+  if (lead) {
+    lead.lastProofGame = params.gameName.slice(0, 60);
+    lead.lastProofRequestedAt = now;
+    persistJson(LEADS_FILE, activeLeads);
+  }
+  recordAnalyticsEvent('proof_delivered', { gameName: params.gameName });
+  persistJson(PROOF_FOLLOWUPS_FILE, pendingProofFollowUps);
+}
+
+export function cancelPendingProofFollowUp(leadId: string) {
+  const item = pendingProofFollowUps[leadId];
+  if (!item || item.sent || item.cancelled) return;
+  item.cancelled = true;
+  delete pendingProofFollowUps[leadId];
+  persistJson(PROOF_FOLLOWUPS_FILE, pendingProofFollowUps);
+}
+
+export async function runPendingProofFollowUps(forceImmediate = false): Promise<{
+  sentCount: number;
+  leadsReminded: string[];
+}> {
+  if (behaviorRules.proofFollowUpEnabled === false && !forceImmediate) {
+    return { sentCount: 0, leadsReminded: [] };
+  }
+  if (behaviorRules.maintenanceMode && !forceImmediate) {
+    return { sentCount: 0, leadsReminded: [] };
+  }
+
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const nowMs = Date.now();
+  const reminded: string[] = [];
+  let changed = false;
+
+  for (const [leadId, job] of Object.entries(pendingProofFollowUps)) {
+    if (job.sent || job.cancelled) {
+      delete pendingProofFollowUps[leadId];
+      changed = true;
+      continue;
+    }
+    if (!forceImmediate && nowMs < job.dueAtMs) continue;
+
+    // Cancel if already approved, pending payment, or blocked/banned
+    if (
+      isLeadApproved(leadId) ||
+      hasPendingPaymentRequest(leadId) ||
+      isLeadCurrentlyBlocked(leadId).blocked
+    ) {
+      delete pendingProofFollowUps[leadId];
+      changed = true;
+      continue;
+    }
+
+    const templateFn =
+      PROOF_FOLLOWUP_TEMPLATES[Math.floor(Math.random() * PROOF_FOLLOWUP_TEMPLATES.length)];
+    const followUpText = templateFn(job.gameName || 'game');
+
+    const chatId =
+      typeof job.telegramChatId === 'number'
+        ? job.telegramChatId
+        : leadId.startsWith('tg_')
+          ? Number(leadId.slice(3)) || null
+          : null;
+
+    if (job.channel === 'telegram') {
+      if (!token || !chatId) {
+        delete pendingProofFollowUps[leadId];
+        changed = true;
+        continue;
+      }
+      try {
+        await callTelegramApi(token, 'sendMessage', {
+          chat_id: chatId,
+          text: followUpText,
+        });
+      } catch (err) {
+        console.warn('Proof follow-up send failed:', err instanceof Error ? err.message : String(err));
+        delete pendingProofFollowUps[leadId];
+        changed = true;
+        continue;
+      }
+    }
+
+    const lead = getLeadById(leadId);
+    const nowIso = new Date().toISOString();
+    if (lead) {
+      lead.transcript = [
+        ...lead.transcript,
+        {
+          id: `prooffu_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          role: 'bot' as const,
+          text: followUpText,
+          timestamp: nowIso,
+        },
+      ].slice(-30);
+      lead.lastMessage = `Proof follow-up sent (${job.gameName})`;
+      lead.updatedAt = nowIso;
+      persistJson(LEADS_FILE, activeLeads);
+    }
+
+    delete pendingProofFollowUps[leadId];
+    changed = true;
+    reminded.push(job.customerName);
+    recordAnalyticsEvent('proof_followup_sent');
+  }
+
+  if (changed) {
+    persistJson(PROOF_FOLLOWUPS_FILE, pendingProofFollowUps);
+  }
+  return { sentCount: reminded.length, leadsReminded: reminded };
+}
+
 loadRuntimeState();
 pruneOldCompletedPayments();
+backfillFraudRegistryFromPayments();
+
+export function normalizeTelegramHandle(raw?: string): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, '')
+    .replace(/^@+/, '')
+    .split(/[/?#\s]/)[0]
+    .trim();
+  if (!/^[A-Za-z0-9_]{3,32}$/.test(cleaned)) return '';
+  return `@${cleaned}`;
+}
+
+export function getPaymentSupportAdminHandle(cfg: BotConfigPayload = activeConfig): string {
+  const support = normalizeTelegramHandle(cfg.profile.paymentSupportAdminHandle);
+  if (support) return support;
+  const owner = normalizeTelegramHandle(cfg.profile.ownerTelegramHandle);
+  return owner || '@owner';
+}
+
+export function formatIstDateTime(now: Date = new Date()): string {
+  return `${new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(now)} IST`;
+}
+
+export function isPaymentProblemMessage(text: string): boolean {
+  const clean = String(text ?? '').trim();
+  if (!clean) return false;
+
+  const hasExplicitFailure =
+    /\b(fail|failed|failing|failure|declined|decline|error|server\s*down|limit\s*(?:exceed|exceeded|cross|full|over|khatam)|kat\s*(?:gaya|gya|gaye|gye)|cut\s*(?:gaya|gya|gaye|gye)|debited|stuck|atak|atakk|problem|issue|dikkat|not\s*working|work\s*(?:nahi|nhi)|kaam\s*(?:nahi|nhi)|(?:nahi|nhi|na|not|ni)\s*ho\s*(?:raha|rha|rahi|rhi|pa\s*raha|payega)|(?:nahi|nhi)\s*chal\s*(?:raha|rha|rahi|rhi))\b/i.test(
+      clean,
+    );
+  if (!hasExplicitFailure) return false;
+
+  // Exclude pure "I already paid & sent screenshot" messages that don't mention failure
+  const looksPaidSuccessOnly =
+    /\b(kar\s*diya|ho\s*gaya|bhej\s*diya|sent|done|successful|completed)\b/i.test(clean) &&
+    !/\b(fail|failed|declined|error|kat\s*gaya|kat\s*gya|kat\s*gaye|cut\s*gaya|debited|stuck|atak|nahi\s*ho\s*raha|nhi\s*ho\s*rha|nahi\s*mila|nhi\s*mila|server\s*down|limit\s*exceed|problem|issue|dikkat)\b/i.test(
+      clean,
+    );
+  if (looksPaidSuccessOnly) return false;
+
+  const mentionsPaymentContext =
+    /\b(pay|payment|paytm|gpay|g\s*pay|google\s*pay|phonepe|phone\s*pe|bhim|upi|scanner|qr|bank|txn|transaction|paisa|paise|amount|money|rupee|rupees|rs|inr|transfer|send)\b|₹/i.test(
+      clean,
+    );
+  return mentionsPaymentContext;
+}
+
+export function buildPaymentProblemCustomerReply(
+  cfg: BotConfigPayload = activeConfig,
+  hasScreenshot = false,
+): string {
+  const supportHandle = getPaymentSupportAdminHandle(cfg);
+  if (hasScreenshot) {
+    return `Bhai aapka payment fail ho gaya hai (screenshot dekh liya). Tension mat lo — maine aapka screenshot, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Wo abhi aapka payment problem solve kara denge, ya aap seedha unse contact kar sakte ho.`;
+  }
+  return `Bhai tension mat lo — agar payment fail ho raha hai ya koi UPI/payment problem aa rahi hai, to maine aapka message, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Aap chahein to fail payment ka screenshot bhi yahin bhej do, ya seedha ${supportHandle} se contact karke turant solve kara lo.`;
+}
+
+function captureSupportAdminChatIdIfMatched(from: Record<string, unknown>, chatId: number) {
+  const targetHandle = normalizeTelegramHandle(activeConfig.profile.paymentSupportAdminHandle);
+  if (!targetHandle) return;
+  const senderUsername = typeof from.username === 'string' ? `@${from.username.trim()}` : '';
+  if (!senderUsername) return;
+  if (senderUsername.toLowerCase() !== targetHandle.toLowerCase()) return;
+  if (supportAdminMeta.chatId === chatId && supportAdminMeta.username.toLowerCase() === targetHandle.toLowerCase()) {
+    return;
+  }
+  supportAdminMeta = {
+    username: targetHandle,
+    chatId,
+    updatedAt: new Date().toISOString(),
+  };
+  persistJson(SUPPORT_ADMIN_FILE, supportAdminMeta);
+}
+
+function getPaymentSupportTarget(ownerChatId: number | null): {
+  chatId: number | null;
+  isDirectSupportAdmin: boolean;
+  configuredHandle: string;
+  hasCustomHandle: boolean;
+} {
+  const customHandle = normalizeTelegramHandle(activeConfig.profile.paymentSupportAdminHandle);
+  if (
+    customHandle &&
+    supportAdminMeta.chatId &&
+    supportAdminMeta.username.toLowerCase() === customHandle.toLowerCase()
+  ) {
+    return {
+      chatId: supportAdminMeta.chatId,
+      isDirectSupportAdmin: true,
+      configuredHandle: customHandle,
+      hasCustomHandle: true,
+    };
+  }
+  const envSupportRaw = process.env.PAYMENT_SUPPORT_CHAT_ID?.trim();
+  const envSupportChatId = envSupportRaw && /^-?\d+$/.test(envSupportRaw) ? Number(envSupportRaw) : null;
+  if (envSupportChatId) {
+    return {
+      chatId: envSupportChatId,
+      isDirectSupportAdmin: true,
+      configuredHandle: customHandle || getPaymentSupportAdminHandle(activeConfig),
+      hasCustomHandle: Boolean(customHandle),
+    };
+  }
+  return {
+    chatId: ownerChatId,
+    isDirectSupportAdmin: false,
+    configuredHandle: customHandle || getPaymentSupportAdminHandle(activeConfig),
+    hasCustomHandle: Boolean(customHandle),
+  };
+}
 
 export function getActiveBotConfig(): BotConfigPayload {
   return activeConfig;
 }
 
 export function setActiveBotConfig(next: BotConfigPayload): BotConfigPayload {
-  activeConfig = next;
+  const prevSupport = normalizeTelegramHandle(activeConfig.profile.paymentSupportAdminHandle);
+  const nextSupport = normalizeTelegramHandle(next.profile.paymentSupportAdminHandle);
+  activeConfig = {
+    ...next,
+    profile: {
+      ...next.profile,
+      paymentSupportAdminHandle: nextSupport,
+    },
+  };
+  if (prevSupport.toLowerCase() !== nextSupport.toLowerCase()) {
+    supportAdminMeta = {
+      username: nextSupport,
+      chatId: null,
+      updatedAt: new Date().toISOString(),
+    };
+    persistJson(SUPPORT_ADMIN_FILE, supportAdminMeta);
+  }
   lastSyncedAt = new Date().toISOString();
   persistJson(CONFIG_FILE, activeConfig);
   return activeConfig;
@@ -512,6 +1751,17 @@ export function setBotBehaviorRules(patch: Partial<BotBehaviorRules>): BotBehavi
       ? Math.max(1, Math.min(1440, Math.trunc(patch.qrFollowUpDelayMinutes)))
       : behaviorRules.qrFollowUpDelayMinutes;
 
+  const nextReportHour =
+    typeof patch.dailyReportHourIst === 'number' && Number.isFinite(patch.dailyReportHourIst)
+      ? Math.max(0, Math.min(23, Math.trunc(patch.dailyReportHourIst)))
+      : (behaviorRules.dailyReportHourIst ?? 22);
+
+  const nextProofDelay =
+    typeof patch.proofFollowUpDelayMinutes === 'number' &&
+    Number.isFinite(patch.proofFollowUpDelayMinutes)
+      ? Math.max(1, Math.min(10, Math.round(patch.proofFollowUpDelayMinutes * 2) / 2))
+      : (behaviorRules.proofFollowUpDelayMinutes ?? 1.5);
+
   behaviorRules = {
     singlePendingRequestOnly:
       typeof patch.singlePendingRequestOnly === 'boolean'
@@ -539,6 +1789,24 @@ export function setBotBehaviorRules(patch: Partial<BotBehaviorRules>): BotBehavi
         ? patch.qrFollowUpEnabled
         : behaviorRules.qrFollowUpEnabled,
     qrFollowUpDelayMinutes: nextDelay,
+    maintenanceMode:
+      typeof patch.maintenanceMode === 'boolean'
+        ? patch.maintenanceMode
+        : Boolean(behaviorRules.maintenanceMode),
+    maintenanceMessage:
+      typeof patch.maintenanceMessage === 'string' && patch.maintenanceMessage.trim()
+        ? patch.maintenanceMessage.trim().slice(0, 600)
+        : (behaviorRules.maintenanceMessage ?? DEFAULT_BEHAVIOR_RULES.maintenanceMessage),
+    dailyReportEnabled:
+      typeof patch.dailyReportEnabled === 'boolean'
+        ? patch.dailyReportEnabled
+        : (behaviorRules.dailyReportEnabled ?? true),
+    dailyReportHourIst: nextReportHour,
+    proofFollowUpEnabled:
+      typeof patch.proofFollowUpEnabled === 'boolean'
+        ? patch.proofFollowUpEnabled
+        : (behaviorRules.proofFollowUpEnabled ?? true),
+    proofFollowUpDelayMinutes: nextProofDelay,
     postApprovalHostingGuide:
       typeof patch.postApprovalHostingGuide === 'string'
         ? patch.postApprovalHostingGuide.trim().slice(0, 1200)
@@ -658,16 +1926,58 @@ function getRecentRejectionCountForLead(leadId: string, resetAtIso?: string | nu
   }).length;
 }
 
-export function setLeadBlockedState(leadId: string, blocked: boolean): CustomerLead | null {
-  const lead = getLeadById(leadId);
+export function getPermanentBannedLeads(): CustomerLead[] {
+  return activeLeads.filter((l) => Boolean(l.isBlocked));
+}
+
+export function setLeadBlockedState(
+  leadId: string,
+  blocked: boolean,
+  banNote?: string,
+): CustomerLead | null {
+  const cleanId = String(leadId ?? '').trim().slice(0, 100);
+  if (!cleanId) return null;
+  let lead = getLeadById(cleanId);
+  if (!lead && blocked && /^tg_\d+$/.test(cleanId)) {
+    const cid = Number(cleanId.slice(3)) || null;
+    lead = {
+      id: cleanId,
+      customerName: `Banned User (${cid ?? cleanId})`,
+      customerHandle: cid ? `ID:${cid}` : cleanId,
+      channel: 'telegram',
+      telegramChatId: cid,
+      interestedPlan: '',
+      status: 'closed',
+      lastMessage: banNote ? `Permanent Ban: ${banNote}` : 'Permanently banned by owner',
+      messageCount: 0,
+      updatedAt: new Date().toISOString(),
+      isBlocked: true,
+      blockedUntil: null,
+      blockReason: 'owner',
+      banNote: (banNote ?? '').trim().slice(0, 160) || undefined,
+      transcript: [],
+    };
+    activeLeads = [lead, ...activeLeads].slice(0, 1000);
+    cancelPendingProofFollowUp(cleanId);
+    persistJson(LEADS_FILE, activeLeads);
+    return lead;
+  }
   if (!lead) return null;
   lead.isBlocked = blocked;
   lead.blockedUntil = null;
   lead.blockReason = blocked ? 'owner' : null;
-  if (!blocked) {
+  if (blocked) {
+    lead.status = 'closed';
+    if (typeof banNote === 'string' && banNote.trim()) {
+      lead.banNote = banNote.trim().slice(0, 160);
+    }
+    cancelPendingProofFollowUp(cleanId);
+  } else {
     lead.spamWarnings = 0;
     lead.paymentRejections = 0;
+    lead.banNote = undefined;
     lead.rejectionResetAt = new Date().toISOString();
+    if (lead.status === 'closed') lead.status = 'new';
   }
   lead.updatedAt = new Date().toISOString();
   persistJson(LEADS_FILE, activeLeads);
@@ -1279,7 +2589,12 @@ function scrubGameExamplesFromRuleText(text: string): string {
 function findMentionedGames(text: string): string[] {
   const found: string[] = [];
   const lower = (text || '').toLowerCase();
-  for (const game of KNOWN_GAME_NAMES) {
+  const candidates = new Set<string>(KNOWN_GAME_NAMES);
+  for (const link of gameProofLinks) {
+    const key = normalizeGameKey(link.gameName);
+    if (key && key.length >= 3) candidates.add(key);
+  }
+  for (const game of candidates) {
     const re = new RegExp(`(?<![a-z0-9])${escapeRegexLiteral(game)}(?![a-z0-9])`, 'i');
     if (re.test(lower)) found.push(game);
   }
@@ -2241,6 +3556,7 @@ export function appendTurnsToLead(params: {
     transcript: params.turns.slice(-30),
   };
   activeLeads = [created, ...activeLeads].slice(0, 1000);
+  recordAnalyticsEvent('new_customer');
   persistJson(LEADS_FILE, activeLeads);
   return created;
 }
@@ -2470,7 +3786,7 @@ CORE BUSY SELLER & ATTITUDE RULES:
    - Check VERIFIED SAVED Q&A below first and reply concisely in that exact meaning (using ONLY active plan prices).
    - When asked price/rates, share ONLY the active plan list cleanly and ask kaunsa plan chahiye.
    - Set "sendScanner": true ONLY when customer explicitly asks for QR/scanner/UPI/payment ("qr do", "scanner bhejo", "upi do", "pay karna hai") OR confirms buying a specific plan right now (and is NOT approved/pending). Whenever "sendScanner" is true, ALWAYS fill "selectedPlan" with the exact active plan title. Otherwise "sendScanner": false!
-   - When customer pays, remind in 1 short line to send screenshot${behaviorRules.requireUtrWithScreenshot ? ` + ${behaviorRules.utrDigitsRequired}-digit UTR` : ''}.
+   - When customer pays, remind in 1 short line to send screenshot${behaviorRules.requireUtrWithScreenshot ? ` + ${behaviorRules.utrDigitsRequired}-digit UTR` : ''} — and strictly ONLY Indian payment (₹499, ₹500, ₹899, ya ₹900) made TODAY is accepted (no Nepal/Pakistan/foreign payments and no old screenshots).
    - NEVER share the app link before owner approves payment.
 
 ACTIVE PLANS & RATES (ONLY SHARE THESE):
@@ -2781,14 +4097,334 @@ export function extractUtrNumber(text: string, digits = behaviorRules.utrDigitsR
   return null;
 }
 
+export const STRICT_ALLOWED_PAYMENT_AMOUNTS = [499, 500, 899, 900] as const;
+const STRICT_ALLOWED_AMOUNT_SET = new Set<number>(STRICT_ALLOWED_PAYMENT_AMOUNTS);
+
+const FOREIGN_PAYMENT_PATTERN =
+  /\b(esewa|e-sewa|khalti|ime\s*pay|connect\s*ips|prabhu\s*pay|fonepay|hamro\s*pay|cellpay|my\s*pay|npr|nrs|nepali|nepal|jazz\s*cash|easy\s*paisa|sada\s*pay|naya\s*pay|raast|upaisa|zindigi|konnect|hbl|meezan|ubl|mcb|allied\s*bank|pkr|pakistani|pakistan|bkash|nagad|rocket|upay|bdt|taka|bangladesh|usd|eur|gbp|aed|sar|cad|aud|sgd|usdt|binance|crypto|paypal|wise|payoneer)\b|रु|रू|[$€£]/i;
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+export function getTodayIstInfo(now: Date = new Date()): {
+  isoDate: string;
+  displayDate: string;
+} {
+  const isoDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  const displayDate = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(now);
+  return { isoDate, displayDate };
+}
+
+function isValidIsoCalendarDate(iso: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function toIsoDate(year: number, month: number, day: number): string | null {
+  const fullYear = year < 100 ? 2000 + year : year;
+  const iso = `${String(fullYear).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return isValidIsoCalendarDate(iso) ? iso : null;
+}
+
+function parseCalendarDateFromText(text: string): string | null {
+  const clean = text.trim();
+  if (!clean) return null;
+
+  // 1. ISO format: YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = /\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/.exec(clean);
+  if (isoMatch) {
+    return toIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+  }
+
+  // 2. Day Month Year: "25 Dec 2026", "25 December, 2026", "05 Dec 26"
+  const dmyWord =
+    /\b(\d{1,2})(?:st|nd|rd|th)?[\s,/-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[\s,/-]+(\d{2,4})\b/i.exec(
+      clean,
+    );
+  if (dmyWord) {
+    const mon = MONTH_NAME_MAP[dmyWord[2].toLowerCase()];
+    if (mon) return toIsoDate(Number(dmyWord[3]), mon, Number(dmyWord[1]));
+  }
+
+  // 3. Month Day Year: "Dec 25, 2026"
+  const mdyWord =
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[\s,/-]+(\d{1,2})(?:st|nd|rd|th)?[\s,/-]+(\d{2,4})\b/i.exec(
+      clean,
+    );
+  if (mdyWord) {
+    const mon = MONTH_NAME_MAP[mdyWord[1].toLowerCase()];
+    if (mon) return toIsoDate(Number(mdyWord[3]), mon, Number(mdyWord[2]));
+  }
+
+  // 4. Numeric Indian format: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YY
+  const dmyNum = /\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b/.exec(clean);
+  if (dmyNum) {
+    return toIsoDate(Number(dmyNum[3]), Number(dmyNum[2]), Number(dmyNum[1]));
+  }
+
+  return null;
+}
+
+function parseAmountFromText(amountText: string): number | null {
+  const clean = amountText.replace(/,/g, '').trim();
+  if (!clean) return null;
+  // Extract numeric token (keep decimal part so 499.50 does NOT become 499)
+  const matches = clean.match(/(?<!\d)\d+(?:\.\d{1,2})?(?!\d)/g);
+  if (!matches || matches.length !== 1) return null;
+  const val = Number(matches[0]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+export interface PaymentStrictValidationInput {
+  isPaymentScreenshot: boolean;
+  isPaymentFailed?: boolean;
+  failureReason?: string;
+  isIndianPayment?: boolean;
+  currencyCode?: string;
+  amountNumber?: number | null;
+  amountText?: string;
+  paymentDateIso?: string;
+  paymentDateTime?: string;
+  paymentApp?: string;
+  verificationNote?: string;
+  foreignPaymentReason?: string;
+  supportAdminHandle?: string;
+  extraAllowedAmounts?: number[];
+}
+
+export interface PaymentStrictValidationResult {
+  valid: boolean;
+  rejectionCode:
+    | null
+    | 'payment_failed'
+    | 'not_payment'
+    | 'foreign_payment'
+    | 'invalid_amount'
+    | 'date_missing'
+    | 'date_old';
+  detectedAmountNumber: number | null;
+  detectedDateIso: string | null;
+  reason: string;
+  replyText: string;
+  logLabel: string;
+}
+
+export function evaluateStrictPaymentReceipt(
+  input: PaymentStrictValidationInput,
+  now: Date = new Date(),
+): PaymentStrictValidationResult {
+  const today = getTodayIstInfo(now);
+
+  // 0. Check failed / declined / error payment screenshot FIRST so it routes straight to Problem Support Admin
+  if (input.isPaymentFailed) {
+    const supportHandle =
+      normalizeTelegramHandle(input.supportAdminHandle) || getPaymentSupportAdminHandle();
+    const failReason = String(input.failureReason || input.verificationNote || 'Payment failed / declined').trim();
+    return {
+      valid: false,
+      rejectionCode: 'payment_failed',
+      detectedAmountNumber:
+        typeof input.amountNumber === 'number' && Number.isFinite(input.amountNumber) && input.amountNumber > 0
+          ? input.amountNumber
+          : null,
+      detectedDateIso: null,
+      reason: failReason,
+      replyText: `Bhai aapka payment fail ho gaya hai (screenshot dekh liya). Tension mat lo — maine aapka screenshot, username aur date-time apne Problem Support Admin (${supportHandle}) ko turant bhej diya hai. Wo abhi aapka payment problem solve kara denge, ya aap seedha unse contact kar sakte ho.`,
+      logLabel: `Payment failed screenshot forwarded to ${supportHandle} (${failReason})`,
+    };
+  }
+
+  if (!input.isPaymentScreenshot) {
+    return {
+      valid: false,
+      rejectionCode: 'not_payment',
+      detectedAmountNumber: null,
+      detectedDateIso: null,
+      reason: input.verificationNote || 'Not a payment screenshot',
+      replyText:
+        'Bhai ye wrong screenshot hai, hum isko approve nahi karenge — aapne abhi payment nahi kiya hai. Kripya payment karke asli payment screenshot (PhonePe / GPay / Paytm / UPI receipt) bhejein, tabhi aapki request aage approve ke liye jayegi.',
+      logLabel: `Non-payment screenshot blocked (${input.verificationNote || 'invalid image'})`,
+    };
+  }
+
+  // 1. Strict Indian payment & INR check (block Nepal, Pakistan, and all other foreign payments)
+  const normalizedCurrency = String(input.currencyCode ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(₹|RS\.?|RUPEES?|INDIAN\s*RUPEE)$/, 'INR');
+  const combinedCountryText = [
+    input.paymentApp ?? '',
+    input.currencyCode ?? '',
+    input.amountText ?? '',
+    input.verificationNote ?? '',
+    input.foreignPaymentReason ?? '',
+  ].join(' ');
+
+  const hitForeignKeyword = FOREIGN_PAYMENT_PATTERN.test(combinedCountryText);
+  const badCurrency = normalizedCurrency !== '' && normalizedCurrency !== 'INR';
+  if (input.isIndianPayment !== true || badCurrency || hitForeignKeyword) {
+    const detail =
+      input.foreignPaymentReason?.trim() ||
+      (badCurrency ? `Currency ${normalizedCurrency}` : '') ||
+      (hitForeignKeyword ? `Non-Indian app/currency (${input.paymentApp || 'Foreign'})` : '') ||
+      'Unverified non-Indian payment';
+    return {
+      valid: false,
+      rejectionCode: 'foreign_payment',
+      detectedAmountNumber: null,
+      detectedDateIso: null,
+      reason: detail,
+      replyText:
+        'Bhai ye wrong payment screenshot hai — hum sirf Indian payment (INR ₹ / UPI: PhonePe, GPay, Paytm, BHIM) hi accept karte hain. Nepal (eSewa/Khalti/NPR), Pakistan (JazzCash/Easypaisa/PKR) ya kisi aur country ka payment accept nahi hota.',
+      logLabel: `Foreign/non-Indian payment blocked (${detail})`,
+    };
+  }
+
+  // 2. Strict exact allowed amount check (ONLY ₹499, ₹500, ₹899, ₹900)
+  const numericFromAi =
+    typeof input.amountNumber === 'number' && Number.isFinite(input.amountNumber) && input.amountNumber > 0
+      ? input.amountNumber
+      : null;
+  const numericFromText = parseAmountFromText(String(input.amountText ?? ''));
+  const resolvedAmount =
+    numericFromAi !== null && numericFromText !== null
+      ? Math.abs(numericFromAi - numericFromText) < 0.001
+        ? numericFromAi
+        : null
+      : (numericFromAi ?? numericFromText);
+
+  if (
+    resolvedAmount === null ||
+    (!STRICT_ALLOWED_AMOUNT_SET.has(resolvedAmount) &&
+      !(input.extraAllowedAmounts ?? []).includes(resolvedAmount))
+  ) {
+    const shownAmount = String(input.amountText ?? '').trim() || (numericFromAi !== null ? `₹${numericFromAi}` : '');
+    const amountSuffix = shownAmount ? ` (${shownAmount})` : '';
+    return {
+      valid: false,
+      rejectionCode: 'invalid_amount',
+      detectedAmountNumber: resolvedAmount,
+      detectedDateIso: null,
+      reason: `Disallowed amount${amountSuffix}. Allowed: ₹499, ₹500, ₹899, ₹900`,
+      replyText: `Bhai aapka ye payment screenshot galat hai — ye dusre amount ka hai${amountSuffix}. Aap exact amount (sirf ₹499, ₹500, ₹899 ya ₹900) ka sahi payment screenshot do, tabhi aapki request aage approve ke liye jayegi.`,
+      logLabel: `Wrong amount screenshot blocked${amountSuffix}`,
+    };
+  }
+
+  // 3. Strict TODAY's date check in IST (Asia/Kolkata) — reject old, future, or unverified dates
+  const rawIso = String(input.paymentDateIso ?? '').trim();
+  const aiIso = isValidIsoCalendarDate(rawIso) ? rawIso : null;
+  const textIso = parseCalendarDateFromText(String(input.paymentDateTime ?? ''));
+
+  // Reject if AI date and visible text date conflict
+  if (aiIso && textIso && aiIso !== textIso) {
+    return {
+      valid: false,
+      rejectionCode: 'date_missing',
+      detectedAmountNumber: resolvedAmount,
+      detectedDateIso: null,
+      reason: `Conflicting receipt dates (${aiIso} vs ${textIso})`,
+      replyText: `Bhai is screenshot me payment ki date aur time sahi se confirm nahi ho rahi hai. Hum sirf aaj ki date (${today.displayDate}) ka fresh payment hi accept karte hain — kripya poora uncropped screenshot bhejein.`,
+      logLabel: `Unverified/conflicting receipt date blocked (${aiIso} vs ${textIso})`,
+    };
+  }
+
+  const detectedDateIso = aiIso ?? textIso;
+  if (!detectedDateIso) {
+    return {
+      valid: false,
+      rejectionCode: 'date_missing',
+      detectedAmountNumber: resolvedAmount,
+      detectedDateIso: null,
+      reason: 'Payment date/time missing or cropped',
+      replyText: `Bhai is screenshot me payment ki date aur time saaf nahi dikh raha hai. Hum sirf aaj ki date (${today.displayDate}) ka fresh payment hi accept karte hain — kripya poora uncropped screenshot bhejein jisme amount, Indian UPI details aur aaj ki date-time saaf dikhe.`,
+      logLabel: `Missing payment date blocked (today is ${today.isoDate})`,
+    };
+  }
+
+  if (detectedDateIso !== today.isoDate) {
+    const shownDate = String(input.paymentDateTime ?? '').trim() || detectedDateIso;
+    return {
+      valid: false,
+      rejectionCode: 'date_old',
+      detectedAmountNumber: resolvedAmount,
+      detectedDateIso,
+      reason: `Receipt date ${detectedDateIso} does not match today IST ${today.isoDate}`,
+      replyText: `Bhai ye wrong payment screenshot hai — ye purane date (${shownDate}) ka payment hai. Hum sirf aaj ki date (${today.displayDate}) ka fresh payment hi accept karte hain. Kripya aaj ka naya payment screenshot bhejein.`,
+      logLabel: `Old/wrong-date payment blocked (${detectedDateIso} != ${today.isoDate})`,
+    };
+  }
+
+  return {
+    valid: true,
+    rejectionCode: null,
+    detectedAmountNumber: resolvedAmount,
+    detectedDateIso,
+    reason: `Indian INR · ₹${resolvedAmount} · Today (${today.displayDate}) verified`,
+    replyText: '',
+    logLabel: '',
+  };
+}
+
 export async function inspectPaymentScreenshotWithAI(params: {
   screenshotUrl: string;
   imageBuffer?: Buffer;
   imageMimeType?: string;
 }): Promise<{
   isPaymentScreenshot: boolean;
+  isPaymentFailed: boolean;
+  failureReason: string;
+  isIndianPayment: boolean;
+  currencyCode: string;
+  amountNumber: number | null;
+  paymentDateIso: string;
   verificationChecked: boolean;
   verificationNote: string;
+  foreignPaymentReason: string;
   utrNumber: string;
   aiDetectedAmount: string;
   aiPaymentDateTime: string;
@@ -2796,8 +4432,15 @@ export async function inspectPaymentScreenshotWithAI(params: {
 }> {
   const uncheckedResult = {
     isPaymentScreenshot: true,
+    isPaymentFailed: false,
+    failureReason: '',
+    isIndianPayment: true,
+    currencyCode: '',
+    amountNumber: null,
+    paymentDateIso: '',
     verificationChecked: false,
     verificationNote: 'AI check unavailable',
+    foreignPaymentReason: '',
     utrNumber: '',
     aiDetectedAmount: '',
     aiPaymentDateTime: '',
@@ -2838,6 +4481,8 @@ export async function inspectPaymentScreenshotWithAI(params: {
     return uncheckedResult;
   }
 
+  const todayIst = getTodayIstInfo();
+
   try {
     const resp = await createInteractionWithFailover(
       {
@@ -2845,23 +4490,48 @@ export async function inspectPaymentScreenshotWithAI(params: {
           { type: 'image', data: base64Data, mime_type: mimeType },
           {
             type: 'text',
-            text: `You are a strict payment verification inspector for an Indian UPI business.
-First verify whether this image ACTUALLY shows real payment details and is GENUINELY a completed/sent/processing UPI or bank payment screenshot (PhonePe, Google Pay, Paytm, BHIM, Amazon Pay, CRED, Navi, FamPay, Super.money, bank UPI/IMPS/NEFT receipt).
-To set isPaymentScreenshot = TRUE, the image MUST clearly show real payment details (at minimum: a visible paid/transferred amount AND payment status such as Paid/Successful/Completed/Sent/Processing OR a visible UPI Ref/UTR/Transaction ID on a real payment app receipt screen).
+            text: `You are a VERY STRICT payment verification inspector for an Indian UPI business.
+Today's date in India Standard Time (IST / Asia/Kolkata) is: ${todayIst.displayDate} (ISO: ${todayIst.isoDate}).
 
+Check ALL of the following carefully:
+A) isPaymentScreenshot: TRUE ONLY if the image genuinely shows real completed/sent/processing payment receipt details (visible paid/transferred amount AND payment status such as Paid/Successful/Completed/Sent/Processing OR a visible UPI Ref/UTR/Transaction ID on a real payment app receipt screen).
 Mark isPaymentScreenshot = FALSE for:
 - Selfies, personal photos, memes, wallpapers, game screenshots, Telegram/WhatsApp chat screenshots
 - Blank/black/blurry unreadable images, stickers, unrelated documents
 - Unpaid QR codes / scanner images, app home screens, bank balance checks, payment-failed / cancelled / declined screens
-- Anything that does NOT contain real payment receipt details.
+- Edited/tampered receipts with obvious font/overlay mismatches.
 
-Also extract:
-1. isPaymentScreenshot: boolean (true ONLY if genuinely a payment screenshot with visible payment details).
-2. verificationNote: Short reason (e.g. "Valid PhonePe payment receipt" or "Not a payment screenshot - chat/selfie/random image").
-3. utrNumber: The exact ${behaviorRules.utrDigitsRequired}-digit UTR / UPI Ref No. / Reference ID / UPI Transaction ID visible in the image (digits only, or empty string if not clearly visible/cutoff).
-4. amountText: Paid amount (e.g. "₹1,499" or "₹499"), or empty string if not visible.
-5. paymentDateTime: Exact Date and Time shown on the receipt (e.g. "15 Dec 2026, 09:42 PM"), or empty string if not visible.
-6. paymentApp: App name like "PhonePe", "Google Pay", "Paytm", "BHIM", or "UPI".`,
+A2) isPaymentFailed & failureReason:
+- Set isPaymentFailed = TRUE (and keep isPaymentScreenshot = FALSE) ONLY if this screenshot clearly shows a **FAILED / DECLINED / CANCELLED / ERROR / STUCK / SERVER DOWN / LIMIT EXCEEDED** payment attempt screen (e.g. "Payment failed", "Transaction declined", "Could not complete", "Bank server down", "UPI limit exceeded", "Something went wrong", "Amount debited but failed", "Technical issue"). Put the short error text in failureReason.
+- For selfies, chats, memes, QR codes, blank images, or successful payments, set isPaymentFailed = FALSE and failureReason = "".
+
+B) isIndianPayment & currencyCode:
+- Set isIndianPayment = TRUE ONLY if the receipt is clearly an **INDIAN** payment in **INR (₹ / Indian Rupee)** via an Indian app/rail (PhonePe, Google Pay / GPay, Paytm, BHIM, Amazon Pay, CRED, Navi, FamPay, Super.money, Indian banks / UPI / IMPS / NEFT / UTR).
+- Set isIndianPayment = FALSE for ANY **Nepal** payment (eSewa, Khalti, IME Pay, ConnectIPS, Prabhu Pay, Fonepay, NPR, रु, रू, Nepal bank), ANY **Pakistan** payment (JazzCash, Easypaisa, SadaPay, NayaPay, Raast, HBL/Meezan/UBL/MCB, PKR, Pakistan bank), Bangladesh (bKash, Nagad, BDT), or ANY other non-Indian currency/country (USD, EUR, GBP, AED, USDT, PayPal, etc.) or if country/currency cannot be confirmed as Indian INR.
+- Note: "Rs." alone is used in Nepal, Pakistan AND India — carefully inspect app UI, UPI/UTR details, logos, phone code, and bank names. Do NOT assume "Rs." is Indian unless clearly an Indian UPI/bank app.
+
+C) Exact paid amount:
+- Read the exact paid amount as BOTH amountNumber (exact numeric value, e.g. 499, 500, 899, 900, 1499, 499.5, or 0 if unreadable) AND amountText (e.g. "₹499", "NPR 500", "PKR 899", "₹1,000"). Do NOT round decimals!
+
+D) Exact receipt calendar date:
+- Read the EXACT full date and time printed ON the payment receipt into paymentDateTime (e.g. "26 Dec 2026, 10:42 AM").
+- Convert the receipt date into paymentDateIso in YYYY-MM-DD format ONLY if the full calendar date (day, month, AND year) is clearly visible on the receipt.
+- CRITICAL: If the date is cropped, blurry, missing, missing the year, or only says "Today" / "Yesterday" without a real calendar date, return EMPTY STRING "" for paymentDateIso (do NOT guess or substitute today's date!).
+
+Return JSON with:
+1. isPaymentScreenshot: boolean
+2. isPaymentFailed: boolean
+3. failureReason: string (short reason if payment failed screen, else "")
+4. isIndianPayment: boolean
+5. currencyCode: string ("INR", "NPR", "PKR", "BDT", "USD", or "UNKNOWN")
+6. foreignPaymentReason: string (short reason if non-Indian, else "")
+7. amountNumber: number (exact numeric paid amount, 0 if unreadable)
+8. amountText: string (exact displayed paid amount with symbol/currency)
+9. paymentDateIso: string (exact YYYY-MM-DD shown on receipt, or "" if missing/unclear/no year)
+10. paymentDateTime: string (exact date and time text shown on receipt, or "")
+11. paymentApp: string (exact app name like "PhonePe", "Google Pay", "Paytm", "BHIM", "eSewa", "Khalti", "JazzCash", "Easypaisa", etc.)
+12. utrNumber: string (exact ${behaviorRules.utrDigitsRequired}-digit UTR / UPI Ref No. / Reference ID / Transaction ID, digits only, or "")
+13. verificationNote: string (short factual summary).`,
           },
         ],
         response_format: {
@@ -2871,19 +4541,33 @@ Also extract:
             type: 'object',
             properties: {
               isPaymentScreenshot: { type: 'boolean' },
-              verificationNote: { type: 'string' },
-              utrNumber: { type: 'string' },
+              isPaymentFailed: { type: 'boolean' },
+              failureReason: { type: 'string' },
+              isIndianPayment: { type: 'boolean' },
+              currencyCode: { type: 'string' },
+              foreignPaymentReason: { type: 'string' },
+              amountNumber: { type: 'number' },
               amountText: { type: 'string' },
+              paymentDateIso: { type: 'string' },
               paymentDateTime: { type: 'string' },
               paymentApp: { type: 'string' },
+              utrNumber: { type: 'string' },
+              verificationNote: { type: 'string' },
             },
             required: [
               'isPaymentScreenshot',
-              'verificationNote',
-              'utrNumber',
+              'isPaymentFailed',
+              'failureReason',
+              'isIndianPayment',
+              'currencyCode',
+              'foreignPaymentReason',
+              'amountNumber',
               'amountText',
+              'paymentDateIso',
               'paymentDateTime',
               'paymentApp',
+              'utrNumber',
+              'verificationNote',
             ],
           },
         },
@@ -2894,24 +4578,44 @@ Also extract:
 
     const parsed = JSON.parse((resp.output_text ?? '{}').trim()) as {
       isPaymentScreenshot?: boolean;
-      verificationNote?: string;
-      utrNumber?: string;
+      isPaymentFailed?: boolean;
+      failureReason?: string;
+      isIndianPayment?: boolean;
+      currencyCode?: string;
+      foreignPaymentReason?: string;
+      amountNumber?: number;
       amountText?: string;
+      paymentDateIso?: string;
       paymentDateTime?: string;
       paymentApp?: string;
+      utrNumber?: string;
+      verificationNote?: string;
     };
-    const isPayment = parsed.isPaymentScreenshot === true;
+    const isFailed = parsed.isPaymentFailed === true;
+    const isPayment = !isFailed && parsed.isPaymentScreenshot === true;
+    const isIndian = isPayment && parsed.isIndianPayment === true;
+    const parsedNum =
+      typeof parsed.amountNumber === 'number' && Number.isFinite(parsed.amountNumber) && parsed.amountNumber > 0
+        ? parsed.amountNumber
+        : null;
     const extractedUtr = isPayment
       ? extractUtrNumber(String(parsed.utrNumber ?? ''), behaviorRules.utrDigitsRequired) || ''
       : '';
     return {
       isPaymentScreenshot: isPayment,
+      isPaymentFailed: isFailed,
+      failureReason: isFailed ? String(parsed.failureReason ?? '').trim().slice(0, 140) : '',
+      isIndianPayment: isIndian,
+      currencyCode: String(parsed.currencyCode ?? '').trim().toUpperCase().slice(0, 12),
+      amountNumber: isPayment || isFailed ? parsedNum : null,
+      paymentDateIso: isPayment ? String(parsed.paymentDateIso ?? '').trim().slice(0, 16) : '',
       verificationChecked: true,
       verificationNote: String(parsed.verificationNote ?? '').trim().slice(0, 140),
+      foreignPaymentReason: String(parsed.foreignPaymentReason ?? '').trim().slice(0, 100),
       utrNumber: extractedUtr,
-      aiDetectedAmount: isPayment ? String(parsed.amountText ?? '').trim().slice(0, 40) : '',
-      aiPaymentDateTime: isPayment ? String(parsed.paymentDateTime ?? '').trim().slice(0, 80) : '',
-      aiPaymentApp: isPayment ? String(parsed.paymentApp ?? '').trim().slice(0, 40) : '',
+      aiDetectedAmount: isPayment || isFailed ? String(parsed.amountText ?? '').trim().slice(0, 40) : '',
+      aiPaymentDateTime: isPayment || isFailed ? String(parsed.paymentDateTime ?? '').trim().slice(0, 80) : '',
+      aiPaymentApp: isPayment || isFailed ? String(parsed.paymentApp ?? '').trim().slice(0, 40) : '',
     };
   } catch (err) {
     console.warn('Screenshot AI verification skipped:', err instanceof Error ? err.message : String(err));
@@ -2936,6 +4640,7 @@ export function createPaymentApprovalRequest(params: {
   ackOverrideText?: string;
   customerNote: string;
   skipScreenshotTurn?: boolean;
+  imageHash?: string;
   config?: BotConfigPayload;
 }): {
   request: PaymentApprovalRequest;
@@ -2979,6 +4684,16 @@ export function createPaymentApprovalRequest(params: {
 
   paymentRequests = [reqObj, ...paymentRequests].slice(0, 100);
   persistJson(PAYMENTS_FILE, paymentRequests);
+  cancelPendingProofFollowUp(params.leadId);
+  recordAnalyticsEvent('payment_submitted');
+  recordFraudArtifact({
+    utr: utrClean,
+    imageHash: params.imageHash,
+    leadId: params.leadId,
+    customerName: params.customerName,
+    requestId: reqObj.id,
+    status: 'pending',
+  });
 
   const customerTurn: ChatTurn = params.skipScreenshotTurn
     ? {
@@ -3041,11 +4756,26 @@ export async function handleCustomerScreenshotSubmission(params: {
 }): Promise<{
   status:
     | 'blocked_duplicate'
+    | 'blocked_fraud'
     | 'blocked_rejected'
     | 'invalid_screenshot'
     | 'awaiting_utr'
     | 'submitted';
   request?: PaymentApprovalRequest;
+  fraudAlert?: {
+    type: 'utr' | 'screenshot';
+    matchValue: string;
+    originalCustomer: string;
+    originalLeadId: string;
+    originalDate: string;
+    originalStatus: string;
+  };
+  supportAlert?: {
+    reason: string;
+    detectedAmount?: string;
+    paymentApp?: string;
+    receiptDateTime?: string;
+  };
   customerTurn: ChatTurn;
   botAckTurn: ChatTurn;
   lead: CustomerLead;
@@ -3118,29 +4848,24 @@ export async function handleCustomerScreenshotSubmission(params: {
     return { status: 'blocked_duplicate', customerTurn, botAckTurn, lead };
   }
 
-  // 2. Always verify with AI Vision that the image is ACTUALLY a payment screenshot (+ extract UTR/Date/Amount)
-  const captionUtr = extractUtrNumber(params.customerNote || '', digits);
-  const aiMeta = await inspectPaymentScreenshotWithAI({
-    screenshotUrl: params.screenshotUrl,
-    imageBuffer: params.imageBuffer,
-    imageMimeType: params.imageMimeType,
-  });
-
-  // 2b. STRICTLY REJECT random / non-payment screenshots BEFORE notifying the owner!
-  if (aiMeta.verificationChecked && !aiMeta.isPaymentScreenshot) {
+  // 1b. #1 Duplicate Screenshot Hash Fraud Lock (checked BEFORE calling Gemini AI — saves quota too!)
+  const imageHash = computeImageSha256(params.imageBuffer, params.screenshotUrl);
+  const hashFraud = findDuplicateFraudMatch({ imageHash, currentLeadId: params.leadId });
+  if (hashFraud) {
+    recordAnalyticsEvent('fraud_blocked');
     const customerTurn: ChatTurn = {
-      id: `cust_inv_${Date.now()}`,
+      id: `cust_frd_${Date.now()}`,
       role: 'customer',
-      text: params.customerNote || 'Photo bheja.',
+      text: params.customerNote || 'Duplicate screenshot bheja.',
       timestamp: now,
       imageUrl: params.screenshotUrl,
-      imageCaption: 'Non-Payment Image Blocked',
+      imageCaption: 'Duplicate Screenshot Blocked (Fraud Lock)',
       attachmentType: 'payment_screenshot',
     };
     const botAckTurn: ChatTurn = {
-      id: `bot_inv_${Date.now() + 1}`,
+      id: `bot_frd_${Date.now() + 1}`,
       role: 'bot',
-      text: 'Bhai ye wrong screenshot hai, hum isko approve nahi karenge — aapne abhi payment nahi kiya hai. Kripya payment karke asli payment screenshot (PhonePe / GPay / Paytm / UPI receipt) bhejein, tabhi aapki request aage approve ke liye jayegi.',
+      text: 'Bhai ye screenshot pehle hi use ho chuka hai (Duplicate Fraud Lock). Ek payment screenshot sirf ek hi baar accept hota hai — kripya naya asli payment screenshot bhejein, warna account permanently ban ho jayega.',
       timestamp: new Date(Date.now() + 150).toISOString(),
     };
     const lead = appendTurnsToLead({
@@ -3152,12 +4877,153 @@ export async function handleCustomerScreenshotSubmission(params: {
       interestedPlan: params.planTitle,
       status: 'ready_to_buy',
       turns: [customerTurn, botAckTurn],
-      lastMessage: `Non-payment screenshot blocked (${aiMeta.verificationNote || 'invalid image'})`,
+      lastMessage: `Fraud lock: Duplicate screenshot reused (orig: ${hashFraud.entry.customerName})`,
     });
-    return { status: 'invalid_screenshot', customerTurn, botAckTurn, lead };
+    return {
+      status: 'blocked_fraud',
+      fraudAlert: {
+        type: 'screenshot',
+        matchValue: hashFraud.matchValue,
+        originalCustomer: hashFraud.entry.customerName,
+        originalLeadId: hashFraud.entry.firstLeadId,
+        originalDate: hashFraud.entry.recordedAt,
+        originalStatus: hashFraud.entry.status,
+      },
+      customerTurn,
+      botAckTurn,
+      lead,
+    };
+  }
+
+  // 2. Always verify with AI Vision that the image is ACTUALLY a payment screenshot (+ extract UTR/Date/Amount)
+  const captionUtr = extractUtrNumber(params.customerNote || '', digits);
+  const aiMeta = await inspectPaymentScreenshotWithAI({
+    screenshotUrl: params.screenshotUrl,
+    imageBuffer: params.imageBuffer,
+    imageMimeType: params.imageMimeType,
+  });
+
+  // 2b. STRICTLY REJECT non-payment, failed-payment (escalated to Problem Support Admin!), non-Indian, wrong-amount, or old/missing-date screenshots!
+  let strictCheckNote = aiMeta.verificationNote;
+  if (aiMeta.verificationChecked) {
+    const strictCheck = evaluateStrictPaymentReceipt({
+      isPaymentScreenshot: aiMeta.isPaymentScreenshot,
+      isPaymentFailed: aiMeta.isPaymentFailed,
+      failureReason: aiMeta.failureReason,
+      isIndianPayment: aiMeta.isIndianPayment,
+      currencyCode: aiMeta.currencyCode,
+      amountNumber: aiMeta.amountNumber,
+      amountText: aiMeta.aiDetectedAmount,
+      paymentDateIso: aiMeta.paymentDateIso,
+      paymentDateTime: aiMeta.aiPaymentDateTime,
+      paymentApp: aiMeta.aiPaymentApp,
+      verificationNote: aiMeta.verificationNote,
+      foreignPaymentReason: aiMeta.foreignPaymentReason,
+      supportAdminHandle: (params.config ?? activeConfig).profile.paymentSupportAdminHandle,
+      extraAllowedAmounts: getAllowedOfferAmountsForLead(params.leadId),
+    });
+    if (!strictCheck.valid) {
+      const captionMap: Record<string, string> = {
+        payment_failed: 'Payment Failed Screenshot (Sent to Support Admin)',
+        not_payment: 'Non-Payment Image Blocked',
+        foreign_payment: 'Foreign/Non-Indian Payment Blocked',
+        invalid_amount: 'Wrong Amount Blocked (Only ₹499/₹500/₹899/₹900)',
+        date_missing: 'Missing Date/Time Blocked',
+        date_old: 'Old Date Payment Blocked',
+      };
+      const customerTurn: ChatTurn = {
+        id: `cust_inv_${Date.now()}`,
+        role: 'customer',
+        text: params.customerNote || 'Photo bheja.',
+        timestamp: now,
+        imageUrl: params.screenshotUrl,
+        imageCaption: captionMap[strictCheck.rejectionCode ?? 'not_payment'] || 'Invalid Screenshot Blocked',
+        attachmentType: 'payment_screenshot',
+      };
+      const botAckTurn: ChatTurn = {
+        id: `bot_inv_${Date.now() + 1}`,
+        role: 'bot',
+        text: strictCheck.replyText,
+        timestamp: new Date(Date.now() + 150).toISOString(),
+      };
+      const lead = appendTurnsToLead({
+        id: params.leadId,
+        customerName: params.customerName,
+        customerHandle: params.customerHandle,
+        channel: params.channel,
+        telegramChatId: params.telegramChatId,
+        interestedPlan: params.planTitle,
+        status: 'ready_to_buy',
+        turns: [customerTurn, botAckTurn],
+        lastMessage: strictCheck.logLabel,
+      });
+      const supportAlert =
+        strictCheck.rejectionCode === 'payment_failed'
+          ? {
+              reason: strictCheck.reason,
+              detectedAmount: aiMeta.aiDetectedAmount || undefined,
+              paymentApp: aiMeta.aiPaymentApp || undefined,
+              receiptDateTime: aiMeta.aiPaymentDateTime || undefined,
+            }
+          : undefined;
+      if (supportAlert) recordAnalyticsEvent('failed_forwarded');
+      return { status: 'invalid_screenshot', supportAlert, customerTurn, botAckTurn, lead };
+    }
+    strictCheckNote = strictCheck.reason;
   }
 
   const detectedUtr = captionUtr || (behaviorRules.autoReadScreenshotUtr ? aiMeta.utrNumber : '');
+
+  // 2c. #1 Duplicate UTR Fraud Lock (blocks recycled UTR from same or any other Telegram user!)
+  if (detectedUtr) {
+    const utrFraud = findDuplicateFraudMatch({
+      utr: detectedUtr,
+      currentLeadId: params.leadId,
+    });
+    if (utrFraud) {
+      recordAnalyticsEvent('fraud_blocked');
+      const customerTurn: ChatTurn = {
+        id: `cust_utrf_${Date.now()}`,
+        role: 'customer',
+        text: params.customerNote || `UTR ${detectedUtr}`,
+        timestamp: now,
+        imageUrl: params.screenshotUrl,
+        imageCaption: `Duplicate UTR Blocked (${detectedUtr})`,
+        attachmentType: 'payment_screenshot',
+      };
+      const botAckTurn: ChatTurn = {
+        id: `bot_utrf_${Date.now() + 1}`,
+        role: 'bot',
+        text: `Bhai ye UTR number (${detectedUtr}) pehle hi use ho chuka hai (Duplicate Fraud Lock). Ek payment UTR sirf ek hi baar valid hota hai — kripya naya payment karke asli screenshot aur naya UTR bhejein.`,
+        timestamp: new Date(Date.now() + 150).toISOString(),
+      };
+      const lead = appendTurnsToLead({
+        id: params.leadId,
+        customerName: params.customerName,
+        customerHandle: params.customerHandle,
+        channel: params.channel,
+        telegramChatId: params.telegramChatId,
+        interestedPlan: params.planTitle,
+        status: 'ready_to_buy',
+        turns: [customerTurn, botAckTurn],
+        lastMessage: `Fraud lock: Duplicate UTR ${detectedUtr} reused`,
+      });
+      return {
+        status: 'blocked_fraud',
+        fraudAlert: {
+          type: 'utr',
+          matchValue: detectedUtr,
+          originalCustomer: utrFraud.entry.customerName,
+          originalLeadId: utrFraud.entry.firstLeadId,
+          originalDate: utrFraud.entry.recordedAt,
+          originalStatus: utrFraud.entry.status,
+        },
+        customerTurn,
+        botAckTurn,
+        lead,
+      };
+    }
+  }
 
   // 3. If UTR is ALREADY visible in screenshot/caption (or UTR check disabled), submit immediately without asking again!
   if (!behaviorRules.requireUtrWithScreenshot || detectedUtr) {
@@ -3176,8 +5042,9 @@ export async function handleCustomerScreenshotSubmission(params: {
       aiDetectedAmount: aiMeta.aiDetectedAmount,
       aiPaymentDateTime: aiMeta.aiPaymentDateTime,
       aiPaymentApp: aiMeta.aiPaymentApp,
-      aiPaymentVerified: aiMeta.verificationChecked ? aiMeta.isPaymentScreenshot : undefined,
-      aiVerificationNote: aiMeta.verificationNote,
+      aiPaymentVerified: aiMeta.verificationChecked ? true : undefined,
+      aiVerificationNote: strictCheckNote,
+      imageHash,
       ackOverrideText: autoAck,
     });
     return { status: 'submitted', ...created };
@@ -3204,6 +5071,9 @@ export async function handleCustomerScreenshotSubmission(params: {
     aiDetectedAmount: aiMeta.aiDetectedAmount,
     aiPaymentDateTime: aiMeta.aiPaymentDateTime,
     aiPaymentApp: aiMeta.aiPaymentApp,
+    aiPaymentVerified: aiMeta.verificationChecked ? true : undefined,
+    aiVerificationNote: strictCheckNote,
+    imageHash,
     customerNote: params.customerNote,
     createdAt: now,
   };
@@ -3247,7 +5117,15 @@ export async function tryCompleteAwaitingUtr(params: {
   config?: BotConfigPayload;
 }): Promise<{
   handled: boolean;
-  status?: 'submitted' | 'need_valid_utr' | 'blocked_duplicate';
+  status?: 'submitted' | 'need_valid_utr' | 'blocked_duplicate' | 'blocked_fraud';
+  fraudAlert?: {
+    type: 'utr' | 'screenshot';
+    matchValue: string;
+    originalCustomer: string;
+    originalLeadId: string;
+    originalDate: string;
+    originalStatus: string;
+  };
   request?: PaymentApprovalRequest;
   telegramFileId?: string;
   customerTurn?: ChatTurn;
@@ -3302,6 +5180,51 @@ export async function tryCompleteAwaitingUtr(params: {
 
   const utr = extractUtrNumber(params.messageText, digits);
   if (utr) {
+    const utrFraud = findDuplicateFraudMatch({ utr, currentLeadId: params.leadId });
+    if (utrFraud) {
+      delete awaitingUtrByLead[params.leadId];
+      persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
+      recordAnalyticsEvent('fraud_blocked');
+      const customerTurn: ChatTurn = {
+        id: `cust_uf_${Date.now()}`,
+        role: 'customer',
+        text: params.messageText,
+        timestamp: now,
+      };
+      const botTurn: ChatTurn = {
+        id: `bot_uf_${Date.now() + 1}`,
+        role: 'bot',
+        text: `Bhai ye UTR number (${utr}) pehle hi use ho chuka hai (Duplicate Fraud Lock). Ek payment UTR sirf ek hi baar valid hota hai — kripya naya payment karke asli screenshot aur naya UTR bhejein.`,
+        timestamp: new Date(Date.now() + 120).toISOString(),
+      };
+      const lead = appendTurnsToLead({
+        id: draft.leadId,
+        customerName: draft.customerName,
+        customerHandle: draft.customerHandle,
+        channel: draft.channel,
+        telegramChatId: draft.telegramChatId,
+        interestedPlan: draft.planTitle,
+        status: 'ready_to_buy',
+        turns: [customerTurn, botTurn],
+        lastMessage: `Fraud lock: Duplicate UTR ${utr} reused`,
+      });
+      return {
+        handled: true,
+        status: 'blocked_fraud',
+        fraudAlert: {
+          type: 'utr',
+          matchValue: utr,
+          originalCustomer: utrFraud.entry.customerName,
+          originalLeadId: utrFraud.entry.firstLeadId,
+          originalDate: utrFraud.entry.recordedAt,
+          originalStatus: utrFraud.entry.status,
+        },
+        customerTurn,
+        botTurn,
+        lead,
+      };
+    }
+
     delete awaitingUtrByLead[params.leadId];
     persistJson(AWAITING_UTR_FILE, awaitingUtrByLead);
 
@@ -3317,6 +5240,9 @@ export async function tryCompleteAwaitingUtr(params: {
       aiDetectedAmount: draft.aiDetectedAmount,
       aiPaymentDateTime: draft.aiPaymentDateTime,
       aiPaymentApp: draft.aiPaymentApp,
+      aiPaymentVerified: draft.aiPaymentVerified,
+      aiVerificationNote: draft.aiVerificationNote,
+      imageHash: draft.imageHash,
       customerNote: draft.customerNote || `UTR: ${utr}`,
       skipScreenshotTurn: true,
       config: params.config,
@@ -3391,6 +5317,31 @@ export async function reviewPaymentRequest(
   req.status = decision;
   req.reviewedAt = now;
   persistJson(PAYMENTS_FILE, paymentRequests);
+
+  const parsedAmt =
+    req.amountInr ??
+    parseAmountFromText(String(req.aiDetectedAmount ?? '')) ??
+    null;
+  if (decision === 'approved') {
+    recordAnalyticsEvent('payment_approved', { amountInr: parsedAmt });
+    recordFraudArtifact({
+      utr: req.utrNumber,
+      leadId: req.leadId,
+      customerName: req.customerName,
+      requestId: req.id,
+      status: 'approved',
+    });
+    const leadForOffer = getLeadById(req.leadId);
+    if (leadForOffer?.appliedOfferCode) {
+      const offer = offerCodes.find((o) => o.code === leadForOffer.appliedOfferCode);
+      if (offer) {
+        offer.usedCount = (offer.usedCount || 0) + 1;
+        persistJson(OFFERS_FILE, offerCodes);
+      }
+    }
+  } else {
+    recordAnalyticsEvent('payment_rejected');
+  }
 
   const lead = getLeadById(req.leadId);
   let lockedFor10Hours = false;
@@ -3665,8 +5616,14 @@ export async function sendTelegramBroadcast(params: {
       if (!cid || seen.has(cid)) continue;
 
       const approved = isLeadApproved(lead.id);
+      const pending = hasPendingPaymentRequest(lead.id);
+      const askedQr = Boolean(lead.scannerSentAt) || lead.status === 'ready_to_buy';
+      const askedProof = Boolean(lead.lastProofRequestedAt);
       if (params.audience === 'approved' && !approved) continue;
       if (params.audience === 'unpaid' && approved) continue;
+      if (params.audience === 'qr_unpaid' && (!askedQr || approved || pending)) continue;
+      if (params.audience === 'proof_askers' && (!askedProof || approved)) continue;
+      if (params.audience === 'pending' && !pending) continue;
 
       seen.add(cid);
       targetChatIds.push(cid);
@@ -4080,7 +6037,14 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
   const customerHandle = from.username ? `@${String(from.username)}` : `ID:${String(from.id ?? '')}`;
   const leadId = `tg_${chatId}`;
 
-  // Check if user is currently blocked / in 10h rejection cooldown / temporarily rate-limited
+  // Auto-link Problem Support Admin numeric chat_id the moment their @username sends /start or any message
+  captureSupportAdminChatIdIfMatched(from, chatId);
+
+  // Cancel any pending 1-2 min proof follow-up the instant customer replies anything!
+  cancelPendingProofFollowUp(leadId);
+  recordAnalyticsEvent('message');
+
+  // Check if user is currently blocked / in 10h rejection cooldown / permanently banned
   const blockState = isLeadCurrentlyBlocked(leadId);
   if (blockState.blocked) {
     if (!blockState.permanent) {
@@ -4089,6 +6053,18 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
         text: buildBlockedReplyMessage(blockState),
       }).catch(() => {});
     }
+    return;
+  }
+
+  // #6 Maintenance / Auto-Pause Mode (skip owner so owner can always test/approve)
+  if (behaviorRules.maintenanceMode && (!ownerChatId || chatId !== ownerChatId)) {
+    const maintMsg =
+      (behaviorRules.maintenanceMessage || '').trim() ||
+      DEFAULT_BEHAVIOR_RULES.maintenanceMessage!;
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: maintMsg,
+    }).catch(() => {});
     return;
   }
 
@@ -4102,10 +6078,8 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
         : '';
     const verifyPart =
       req.aiPaymentVerified === true
-        ? '\nAI Verify: Payment Screenshot Confirmed'
-        : req.aiVerificationNote
-          ? `\nAI Verify: ${req.aiVerificationNote}`
-          : '';
+        ? `\nAI Verify: ${req.aiVerificationNote || 'Indian INR · Exact Amount · Today Verified'}`
+        : '\nAI Verify: Unavailable — Check Indian INR, ₹499/₹500/₹899/₹900 & Today Date manually';
     const captionText = `New Payment Approval Request\nCustomer: ${req.customerName} (${req.customerHandle})\nPlan: ${req.planTitle}${amountPart}\nUTR / Ref ID: ${
       req.utrNumber || 'Not Provided'
     }${datePart}${verifyPart}\nNote: ${req.customerNote}`;
@@ -4133,6 +6107,69 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
         reply_markup: replyMarkup,
       }).catch((err) => {
         console.error('Owner Telegram notify failed:', err instanceof Error ? err.message : String(err));
+      });
+    }
+  }
+
+  async function notifyPaymentSupportAdmin(alert: {
+    customerName: string;
+    customerHandle: string;
+    customerChatId: number;
+    planTitle?: string;
+    reason: string;
+    messageText: string;
+    detectedAmount?: string;
+    paymentApp?: string;
+    receiptDateTime?: string;
+    fileId?: string;
+  }) {
+    const target = getPaymentSupportTarget(ownerChatId);
+    if (!target.chatId) return;
+
+    // Cooldown only for repeated text-only alerts; failed screenshots ALWAYS forward immediately
+    if (!alert.fileId) {
+      const prevTs = paymentProblemAlertCooldown.get(`tg_${alert.customerChatId}`) ?? 0;
+      if (Date.now() - prevTs < PAYMENT_PROBLEM_ALERT_COOLDOWN_MS) return;
+      paymentProblemAlertCooldown.set(`tg_${alert.customerChatId}`, Date.now());
+    }
+
+    const istNow = formatIstDateTime();
+    const lines = [
+      'PAYMENT PROBLEM / FAILED ALERT',
+      `Customer: ${alert.customerName} (${alert.customerHandle})`,
+      `Customer ID: ${alert.customerChatId}`,
+      `Plan: ${alert.planTitle || 'Not Selected'}`,
+    ];
+    if (alert.detectedAmount || alert.paymentApp) {
+      lines.push(`Details: ${[alert.detectedAmount, alert.paymentApp].filter(Boolean).join(' · ')}`);
+    }
+    if (alert.receiptDateTime) {
+      lines.push(`Screenshot Time: ${alert.receiptDateTime}`);
+    }
+    lines.push(`Alert Time: ${istNow}`);
+    lines.push(`Issue: ${alert.reason}`);
+    lines.push(`Message: ${alert.messageText.slice(0, 350)}`);
+    if (!target.isDirectSupportAdmin && target.hasCustomHandle) {
+      lines.push(
+        `\nNote: Direct DM ke liye ${target.configuredHandle} ko bot par /start bhejne bol dein.`,
+      );
+    }
+    const text = lines.join('\n').slice(0, 1000);
+
+    if (alert.fileId) {
+      await callTelegramApi(token, 'sendPhoto', {
+        chat_id: target.chatId,
+        photo: alert.fileId,
+        caption: text,
+      }).catch((err) => {
+        console.error('Support admin screenshot notify failed:', err instanceof Error ? err.message : String(err));
+      });
+    } else {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: target.chatId,
+        text,
+      }).catch((err) => {
+        console.error('Support admin text notify failed:', err instanceof Error ? err.message : String(err));
       });
     }
   }
@@ -4178,6 +6215,35 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
 
     if (submission.status === 'submitted' && submission.request) {
       await notifyOwnerTelegramApproval(submission.request, fileId || undefined);
+    } else if (submission.status === 'blocked_fraud' && submission.fraudAlert && ownerChatId) {
+      const f = submission.fraudAlert;
+      const alertText = [
+        'DUPLICATE FRAUD LOCK ALERT',
+        `Type: ${f.type === 'utr' ? 'Reused UTR Number' : 'Reused Payment Screenshot'}`,
+        `Match: ${f.matchValue}`,
+        `Attempted By: ${customerName} (${customerHandle}) · ID: ${chatId}`,
+        `Original User: ${f.originalCustomer} (${f.originalLeadId})`,
+        `Original Status: ${f.originalStatus}`,
+        `Alert Time: ${formatIstDateTime()}`,
+        '\nAction: Automatically BLOCKED (not queued for approval).',
+      ].join('\n');
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: ownerChatId,
+        text: alertText,
+      }).catch(() => {});
+    } else if (submission.supportAlert) {
+      await notifyPaymentSupportAdmin({
+        customerName,
+        customerHandle,
+        customerChatId: chatId,
+        planTitle: existingLead?.interestedPlan || '',
+        reason: submission.supportAlert.reason,
+        messageText: caption || 'Customer sent failed payment screenshot.',
+        detectedAmount: submission.supportAlert.detectedAmount,
+        paymentApp: submission.supportAlert.paymentApp,
+        receiptDateTime: submission.supportAlert.receiptDateTime,
+        fileId: fileId || undefined,
+      });
     }
 
     telegramStatus.handledTelegramMessages += 1;
@@ -4213,6 +6279,63 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
 
     const existingLead = getLeadById(leadId);
     const history = existingLead?.transcript.map((t) => ({ role: t.role, text: t.text })) ?? [];
+
+    // Check deterministic Game Proof Link request on voice transcript BEFORE calling Gemini
+    const voiceProofCheck = tryResolveGameProofLinkRequest({
+      leadId,
+      message: effectiveText,
+      history,
+      cfg: activeConfig,
+    });
+    if (voiceProofCheck.handled && voiceProofCheck.reply) {
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: voiceProofCheck.reply,
+      });
+      const now = new Date().toISOString();
+      appendTurnsToLead({
+        id: leadId,
+        customerName,
+        customerHandle,
+        channel: 'telegram',
+        telegramChatId: chatId,
+        interestedPlan: existingLead?.interestedPlan || '',
+        status: existingLead?.status || 'doubt_resolved',
+        turns: [
+          {
+            id: `tg_v_${Date.now()}`,
+            role: 'customer',
+            text: transcript ? `[Voice Note] ${transcript}` : '[Voice Note]',
+            timestamp: now,
+            attachmentType: 'voice_note',
+            voiceTranscript: transcript || undefined,
+          },
+          {
+            id: `tg_b_${Date.now() + 1}`,
+            role: 'bot',
+            text: voiceProofCheck.reply,
+            timestamp: new Date(Date.now() + 100).toISOString(),
+          },
+        ],
+        lastMessage:
+          voiceProofCheck.action === 'delivered_proof'
+            ? `Sent ${voiceProofCheck.matchedGame} proof link`
+            : `Proof request: ${voiceProofCheck.action}`,
+      });
+      if (voiceProofCheck.action === 'delivered_proof' && voiceProofCheck.matchedGame) {
+        scheduleProofFollowUp({
+          leadId,
+          telegramChatId: chatId,
+          channel: 'telegram',
+          customerName,
+          gameName: voiceProofCheck.matchedGame,
+        });
+      }
+      telegramStatus.handledTelegramMessages += 1;
+      telegramStatus.handledVoiceMessages += 1;
+      return;
+    }
+
     const result = await generateHumanBotReply({
       message: effectiveText,
       history,
@@ -4307,13 +6430,129 @@ async function processTelegramUpdate(token: string, update: Record<string, unkno
     });
     if (utrCompletion.status === 'submitted' && utrCompletion.request) {
       await notifyOwnerTelegramApproval(utrCompletion.request, utrCompletion.telegramFileId);
+    } else if (utrCompletion.status === 'blocked_fraud' && utrCompletion.fraudAlert && ownerChatId) {
+      const f = utrCompletion.fraudAlert;
+      await callTelegramApi(token, 'sendMessage', {
+        chat_id: ownerChatId,
+        text: `DUPLICATE FRAUD LOCK ALERT\nType: Reused UTR Number\nUTR: ${f.matchValue}\nAttempted By: ${customerName} (${customerHandle}) · ID: ${chatId}\nOriginal User: ${f.originalCustomer} (${f.originalLeadId})\nAlert Time: ${formatIstDateTime()}\n\nAction: Automatically BLOCKED.`,
+      }).catch(() => {});
     }
     telegramStatus.handledTelegramMessages += 1;
     return;
   }
 
   const existingLead = getLeadById(leadId);
+
+  // 4a-offer. Check active Offer/Discount Code redemption deterministically BEFORE Gemini
+  const offerAttempt = tryApplyOfferCodeFromMessage(leadId, userText);
+  if (offerAttempt.applied && offerAttempt.replyText) {
+    const now = new Date().toISOString();
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: offerAttempt.replyText,
+    });
+    appendTurnsToLead({
+      id: leadId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      telegramChatId: chatId,
+      interestedPlan: existingLead?.interestedPlan || '',
+      status: existingLead?.status || 'ready_to_buy',
+      turns: [
+        { id: `tg_u_${Date.now()}`, role: 'customer', text: userText, timestamp: now },
+        { id: `tg_b_${Date.now() + 1}`, role: 'bot', text: offerAttempt.replyText, timestamp: new Date(Date.now() + 100).toISOString() },
+      ],
+      lastMessage: offerAttempt.offer ? `Applied offer ${offerAttempt.offer.code}` : 'Expired offer attempted',
+    });
+    telegramStatus.handledTelegramMessages += 1;
+    return;
+  }
+
+  // 4b. Customer reports payment failed / UPI error / payment not working -> Escalate immediately to Problem Support Admin
+  if (isPaymentProblemMessage(userText)) {
+    recordAnalyticsEvent('failed_forwarded');
+    const replyText = buildPaymentProblemCustomerReply(activeConfig, false);
+    const now = new Date().toISOString();
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: replyText,
+    });
+    await notifyPaymentSupportAdmin({
+      customerName,
+      customerHandle,
+      customerChatId: chatId,
+      planTitle: existingLead?.interestedPlan || '',
+      reason: 'Customer reported payment failed / payment issue',
+      messageText: userText,
+    });
+    appendTurnsToLead({
+      id: leadId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      telegramChatId: chatId,
+      interestedPlan: existingLead?.interestedPlan || '',
+      status: 'ready_to_buy',
+      turns: [
+        { id: `tg_u_${Date.now()}`, role: 'customer', text: userText, timestamp: now },
+        { id: `tg_b_${Date.now() + 1}`, role: 'bot', text: replyText, timestamp: new Date(Date.now() + 100).toISOString() },
+      ],
+      lastMessage: `Payment problem escalated to ${getPaymentSupportAdminHandle(activeConfig)}`,
+    });
+    telegramStatus.handledTelegramMessages += 1;
+    return;
+  }
+
   const history = existingLead?.transcript.map((t) => ({ role: t.role, text: t.text })) ?? [];
+
+  // 4c. Deterministic Game Proof Link verifier (NEVER leaks saved game names, NEVER sends wrong link, clarifies apps like 1win vs exact game!)
+  const proofCheck = tryResolveGameProofLinkRequest({
+    leadId,
+    message: userText,
+    history,
+    cfg: activeConfig,
+  });
+  if (proofCheck.handled && proofCheck.reply) {
+    const now = new Date().toISOString();
+    await callTelegramApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: proofCheck.reply,
+    });
+    appendTurnsToLead({
+      id: leadId,
+      customerName,
+      customerHandle,
+      channel: 'telegram',
+      telegramChatId: chatId,
+      interestedPlan: existingLead?.interestedPlan || '',
+      status: existingLead?.status || 'doubt_resolved',
+      turns: [
+        { id: `tg_u_${Date.now()}`, role: 'customer', text: userText, timestamp: now },
+        {
+          id: `tg_b_${Date.now() + 1}`,
+          role: 'bot',
+          text: proofCheck.reply,
+          timestamp: new Date(Date.now() + 100).toISOString(),
+        },
+      ],
+      lastMessage:
+        proofCheck.action === 'delivered_proof'
+          ? `Sent ${proofCheck.matchedGame} proof link`
+          : `Proof request: ${proofCheck.action}`,
+    });
+    if (proofCheck.action === 'delivered_proof' && proofCheck.matchedGame) {
+      scheduleProofFollowUp({
+        leadId,
+        telegramChatId: chatId,
+        channel: 'telegram',
+        customerName,
+        gameName: proofCheck.matchedGame,
+      });
+    }
+    telegramStatus.handledTelegramMessages += 1;
+    return;
+  }
 
   const result = await generateHumanBotReply({
     message: userText,
@@ -4471,9 +6710,15 @@ export async function disableTelegramWebhook(): Promise<LiveBotStatus> {
 export function startTelegramBotIfConfigured() {
   if (!followUpSchedulerStarted) {
     followUpSchedulerStarted = true;
+    let tickCount = 0;
     setInterval(() => {
-      void runPendingQrFollowUps(false).catch(() => {});
-    }, 60_000);
+      tickCount += 1;
+      void runPendingProofFollowUps(false).catch(() => {});
+      if (tickCount % 4 === 0) {
+        void runPendingQrFollowUps(false).catch(() => {});
+        void maybeSendScheduledDailyReport().catch(() => {});
+      }
+    }, 15_000);
   }
 
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();

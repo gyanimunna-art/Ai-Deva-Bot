@@ -1037,6 +1037,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
             <button type="button" class="seg-btn" onclick="setLeadFilter('ready_to_buy', this)">QR Sent</button>
             <button type="button" class="seg-btn" onclick="setLeadFilter('payment_pending', this)">Pay Pending</button>
             <button type="button" class="seg-btn" onclick="setLeadFilter('approved', this)">Approved</button>
+            <button type="button" class="seg-btn" onclick="setLeadFilter('banned', this)">Banned</button>
           </div>
         </div>
         <div id="leadsList"></div>
@@ -1073,9 +1074,12 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           <label class="field">
             <span>Target Audience</span>
             <select id="bcAudience">
-              <option value="unpaid">Unpaid Leads Only</option>
-              <option value="all">All Telegram Users</option>
+              <option value="unpaid">All Unpaid Leads</option>
+              <option value="qr_unpaid">QR Liya Par Pay Nahi Kiya</option>
+              <option value="proof_askers">Proof Maanga Par Buy Nahi Kiya</option>
+              <option value="pending">Payment Pending Review</option>
               <option value="approved">Approved Buyers Only</option>
+              <option value="all">All Telegram Users</option>
             </select>
           </label>
           <label class="field">
@@ -1098,9 +1102,22 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           </div>
           <div class="grid-2">
             <button type="button" class="btn btn-ghost" onclick="sendBroadcast(true)">Test Owner</button>
-            <button type="button" class="btn btn-primary" onclick="sendBroadcast(false)">Send All</button>
+            <button type="button" class="btn btn-primary" onclick="sendBroadcast(false)">Send Targeted</button>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div>
+              <h2 class="card-title">Offer / Discount Codes</h2>
+              <p class="card-sub">Codes jaise SAVE50 (₹50 off) banao — customer chat me code bhejne par exact discount apply ho jata hai.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="addOfferCodeRow()">+ Add Code</button>
+          </div>
+          <div id="offerCodesEditor"></div>
+          <button type="button" class="btn btn-primary btn-block" style="margin-top:10px;" onclick="saveOfferCodesLive()">Save Offer Codes Live</button>
+        </div>
+
         <div id="bcHistory"></div>
       </div>
     </section>
@@ -1266,10 +1283,19 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           <span>App Delivery Message</span>
           <textarea id="cfgAppMsg" rows="2"></textarea>
         </label>
-        <label class="field">
-          <span>Owner Telegram @Handle</span>
-          <input type="text" id="cfgOwnerHandle" />
-        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Owner Telegram @Handle</span>
+            <input type="text" id="cfgOwnerHandle" placeholder="@owner_username" />
+          </label>
+          <label class="field">
+            <span>Problem Support Admin @Username</span>
+            <input type="text" id="cfgSupportAdminHandle" placeholder="@payment_admin" />
+          </label>
+        </div>
+        <p style="font-size:11.5px;color:var(--ink-3);margin:-6px 0 12px;line-height:1.45;">
+          Payment fail ya problem screenshot/message aane par bot turant is admin ko customer @username, screenshot aur IST date-time ke saath bhej dega. Direct DM ke liye ye admin ek baar bot par <b>/start</b> bhej de.
+        </p>
         <label class="field">
           <span>Discount Policy / Bargaining Rule</span>
           <textarea id="cfgDiscount" rows="2"></textarea>
@@ -1291,6 +1317,18 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         </div>
         <div id="plansEditor"></div>
         <button type="button" class="btn btn-primary btn-block" onclick="saveBasicConfig()">Save All Plans Live</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Game Proof Links</h2>
+            <p class="card-sub">Har exact game name ke bagal me uska Telegram proof channel link dalein. Bot khud se koi game naam nahi batayega; app naam (jaise 1win) par exact game puchh kar hi sahi link bhejega.</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="addProofLink()">Add Games</button>
+        </div>
+        <div id="proofLinksEditor"></div>
+        <button type="button" class="btn btn-primary btn-block" onclick="saveProofLinks()">Save Proof Links Live</button>
       </div>
     </section>
 
@@ -1319,6 +1357,70 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         <div style="margin-top: 14px;">
           <button type="button" class="btn btn-green btn-block" onclick="enableWebhookHere()">Enable 24/7 Webhook on This URL</button>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Daily Sales &amp; Analytics Report</h2>
+            <p class="card-sub">Aaj ki kamai, approved/rejected payments, blocked frauds aur top proof games.</p>
+          </div>
+        </div>
+        <div id="analyticsBox" style="font-size: 13px; color: var(--ink-2); line-height: 1.65;">Loading analytics...</div>
+        <div style="margin-top: 12px;">
+          <button type="button" class="btn btn-primary btn-block" onclick="sendDailyReportNow()">Send Today Report to Telegram</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Maintenance Mode &amp; Auto Follow-Ups</h2>
+            <p class="card-sub">1-tap Pause mode, proof bhejne ke 1–2 min baad auto follow-up aur auto daily report time.</p>
+          </div>
+        </div>
+        <label class="toggle-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;">
+          <span style="font-size:13px;font-weight:600;color:var(--ink);">Maintenance / Auto-Pause Mode</span>
+          <input type="checkbox" id="opsMaintenanceToggle" style="width:18px;height:18px;" />
+        </label>
+        <label class="field">
+          <span>Pause Message (Customer Reply)</span>
+          <textarea id="opsMaintenanceMsg" rows="2" placeholder="Bhai abhi booking paused hai, jaldi open hoga..."></textarea>
+        </label>
+        <label class="toggle-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;">
+          <span style="font-size:13px;font-weight:600;color:var(--ink);">Proof Delivery Follow-Up (1–2 min baad)</span>
+          <input type="checkbox" id="opsProofFollowToggle" style="width:18px;height:18px;" />
+        </label>
+        <div class="grid-2" style="margin-bottom:10px;">
+          <label class="field" style="margin:0;">
+            <span>Proof Follow-Up (Min)</span>
+            <input type="number" step="0.5" min="1" max="10" id="opsProofFollowMin" placeholder="1.5" />
+          </label>
+          <label class="field" style="margin:0;">
+            <span>Daily Report Hour (IST 0–23)</span>
+            <input type="number" min="0" max="23" id="opsReportHour" placeholder="22" />
+          </label>
+        </div>
+        <label class="toggle-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0 10px;">
+          <span style="font-size:13px;font-weight:600;color:var(--ink);">Auto Daily Report on Telegram</span>
+          <input type="checkbox" id="opsDailyReportToggle" style="width:18px;height:18px;" />
+        </label>
+        <button type="button" class="btn btn-green btn-block" onclick="saveOpsSettingsLive()">Save Ops Settings Live</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 class="card-title">Permanent Ban List (Scammers)</h2>
+            <p class="card-sub">Banned users ke message aur screenshots puri tarah ignore honge.</p>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <input type="text" id="banInputId" placeholder="Telegram ID (e.g. 123456789)" />
+          <input type="text" id="banInputNote" placeholder="Reason (optional)" />
+        </div>
+        <button type="button" class="btn btn-danger btn-block" style="margin-bottom:10px;" onclick="addPermanentBan()">Permanent Ban User</button>
+        <div id="banListBox" style="font-size:12.5px;color:var(--ink-2);">No banned users.</div>
       </div>
 
       <div class="card">
@@ -1545,6 +1647,10 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       broadcasts: [],
       trainingLogs: [],
       behaviorRules: null,
+      proofLinks: [],
+      offers: [],
+      analytics: null,
+      banned: [],
       config: null,
       status: null,
       health: null,
@@ -1785,6 +1891,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       const box = document.getElementById('leadsList');
       const items = state.leads.filter(l => {
         if (state.leadFilter === 'telegram' && l.channel !== 'telegram') return false;
+        if (state.leadFilter === 'banned' && !l.isBlocked) return false;
         if (['ready_to_buy', 'payment_pending', 'approved'].includes(state.leadFilter) && l.status !== state.leadFilter) return false;
         if (q && !(l.customerName + ' ' + l.customerHandle + ' ' + l.lastMessage + ' ' + l.interestedPlan).toLowerCase().includes(q)) return false;
         return true;
@@ -2206,6 +2313,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       document.getElementById('cfgAppUrl').value = p.appDownloadUrl || '';
       document.getElementById('cfgAppMsg').value = p.appDeliveryMessage || '';
       document.getElementById('cfgOwnerHandle').value = p.ownerTelegramHandle || '';
+      document.getElementById('cfgSupportAdminHandle').value = p.paymentSupportAdminHandle || '';
       document.getElementById('cfgDiscount').value = p.discountPolicy || '';
       document.getElementById('cfgNotes').value = p.trainingNotes || '';
       document.getElementById('qrPreviewImg').src = resolveMediaUrl('/api/bot/scanner?v=' + Date.now());
@@ -2261,6 +2369,68 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       renderPlansEditor();
     }
 
+    function renderProofLinksEditor() {
+      const box = document.getElementById('proofLinksEditor');
+      if (!box) return;
+      const list = Array.isArray(state.proofLinks) ? state.proofLinks : [];
+      if (!list.length) {
+        box.innerHTML = '<div style="font-size:12.5px;color:var(--ink-3);background:var(--bg-2);border:1px dashed var(--line);border-radius:10px;padding:14px;text-align:center;margin-bottom:10px;">Abhi koi game proof link add nahi hai. Upar "Add Games" button dabakar Game Name aur Telegram/Proof link add karein.</div>';
+        return;
+      }
+      box.innerHTML = list.map((pl, idx) =>
+        '<div class="plan-row-box">' +
+          '<div class="grid-2" style="margin-bottom:8px;">' +
+            '<input type="text" value="' + esc(pl.gameName || '') + '" oninput="updateProofLink(' + idx + ', &quot;gameName&quot;, this.value)" placeholder="Exact Game Name" />' +
+            '<input type="url" class="mono" value="' + esc(pl.proofUrl || '') + '" oninput="updateProofLink(' + idx + ', &quot;proofUrl&quot;, this.value)" placeholder="https://t.me/..." />' +
+          '</div>' +
+          '<div class="row-between">' +
+            '<label style="font-size:12.5px;font-weight:600;color:var(--ink-2);display:inline-flex;align-items:center;gap:7px;cursor:pointer;"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);" ' + (pl.active !== false ? 'checked' : '') + ' onchange="updateProofLink(' + idx + ', &quot;active&quot;, this.checked)" /> Active</label>' +
+            '<button type="button" class="btn btn-red btn-sm" onclick="removeProofLink(' + idx + ')">Remove</button>' +
+          '</div>' +
+        '</div>'
+      ).join('');
+    }
+
+    function addProofLink() {
+      if (!Array.isArray(state.proofLinks)) state.proofLinks = [];
+      state.proofLinks.push({
+        id: 'proof_' + Date.now(),
+        gameName: '',
+        proofUrl: '',
+        active: true
+      });
+      renderProofLinksEditor();
+    }
+
+    function updateProofLink(idx, key, val) {
+      if (!Array.isArray(state.proofLinks) || !state.proofLinks[idx]) return;
+      state.proofLinks[idx][key] = val;
+    }
+
+    function removeProofLink(idx) {
+      if (!Array.isArray(state.proofLinks)) return;
+      state.proofLinks.splice(idx, 1);
+      renderProofLinksEditor();
+    }
+
+    async function saveProofLinks() {
+      const list = Array.isArray(state.proofLinks) ? state.proofLinks : [];
+      const clean = list
+        .map(p => ({ id: p.id, gameName: String(p.gameName || '').trim(), proofUrl: String(p.proofUrl || '').trim(), active: p.active !== false }))
+        .filter(p => p.gameName && p.proofUrl);
+      const bad = clean.find(p => !/^https?:\\/\\//i.test(p.proofUrl));
+      if (bad) {
+        showToast('"' + bad.gameName + '" ka link https:// se shuru hona chahiye.');
+        return;
+      }
+      try {
+        const res = await api('/api/bot/proof-links', { method: 'POST', body: JSON.stringify({ links: clean }) });
+        state.proofLinks = res.links || clean;
+        renderProofLinksEditor();
+        showToast('Game proof links live bot par save ho gaye!');
+      } catch (err) { showToast(err.message); }
+    }
+
     async function saveBasicConfig() {
       if (!state.config) return;
       state.config.profile.botName = document.getElementById('cfgBotName').value.trim() || state.config.profile.botName;
@@ -2270,6 +2440,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
       state.config.profile.appDownloadUrl = document.getElementById('cfgAppUrl').value.trim();
       state.config.profile.appDeliveryMessage = document.getElementById('cfgAppMsg').value.trim();
       state.config.profile.ownerTelegramHandle = document.getElementById('cfgOwnerHandle').value.trim();
+      state.config.profile.paymentSupportAdminHandle = document.getElementById('cfgSupportAdminHandle').value.trim();
       state.config.profile.discountPolicy = document.getElementById('cfgDiscount').value.trim();
       state.config.profile.trainingNotes = document.getElementById('cfgNotes').value.trim();
       try {
@@ -2521,7 +2692,7 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
     async function refreshAll(showConfirmToast) {
       if (!AUTH_TOKEN) return;
       try {
-        const [health, status, pays, leads, bcs, cfg, logsResp, behResp] = await Promise.all([
+        const [health, status, pays, leads, bcs, cfg, logsResp, behResp, proofResp, analyticsResp, bansResp, offersResp] = await Promise.all([
           api('/health'),
           api('/api/bot/status'),
           api('/api/bot/payments'),
@@ -2529,7 +2700,11 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
           api('/api/bot/broadcasts'),
           api('/api/bot/config'),
           api('/api/bot/training-logs'),
-          api('/api/bot/behavior')
+          api('/api/bot/behavior'),
+          api('/api/bot/proof-links').catch(() => ({ links: [] })),
+          api('/api/bot/analytics').catch(() => ({ analytics: null })),
+          api('/api/bot/bans').catch(() => ({ banned: [] })),
+          api('/api/bot/offers').catch(() => ({ offers: [] }))
         ]);
         state.health = health;
         state.status = status;
@@ -2550,6 +2725,21 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         if (behResp && behResp.rules) {
           state.behaviorRules = behResp.rules;
           renderBehaviorForm();
+          renderOpsSettingsForm();
+        }
+        if (proofResp && Array.isArray(proofResp.links)) {
+          state.proofLinks = proofResp.links;
+          renderProofLinksEditor();
+        }
+        if (analyticsResp && analyticsResp.analytics) {
+          state.analytics = analyticsResp.analytics;
+        }
+        if (bansResp && Array.isArray(bansResp.banned)) {
+          state.banned = bansResp.banned;
+        }
+        if (offersResp && Array.isArray(offersResp.offers)) {
+          state.offers = offersResp.offers;
+          renderOfferCodesEditor();
         }
         if (cfg && cfg.profile) {
           state.config = cfg;
@@ -2579,11 +2769,181 @@ export function generateAdminPanelHtml(defaultServerUrl = ''): string {
         renderBroadcasts();
         renderTrainLogs();
         renderServerHealth();
+        renderAnalyticsCard();
+        renderBanList();
         if (showConfirmToast) showToast('Synced with live bot server.');
       } catch (err) {
         state.health = null;
         renderServerHealth();
         if (showConfirmToast) showToast(err.message);
+      }
+    }
+
+    function renderAnalyticsCard() {
+      const box = document.getElementById('analyticsBox');
+      if (!box) return;
+      const a = state.analytics;
+      if (!a || !a.today) {
+        box.innerHTML = 'No analytics recorded yet.';
+        return;
+      }
+      const t = a.today;
+      const topGames = Array.isArray(a.topGamesToday) && a.topGamesToday.length
+        ? a.topGamesToday.map(g => esc(g.gameName) + ' (' + esc(String(g.count)) + ')').join(', ')
+        : 'None yet';
+      box.innerHTML =
+        '<div class="kv-row"><span>Aaj Ki Kamai (Approved)</span><strong style="color:var(--green-text);">₹' + esc(String(t.revenueInr || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Approved / Rejected</span><strong>' + esc(String(t.approvedPayments || 0)) + ' / ' + esc(String(t.rejectedPayments || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Naye Customers / Msgs</span><strong>' + esc(String(t.newCustomers || 0)) + ' / ' + esc(String(t.totalMessages || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Duplicate Fraud Blocked</span><strong style="color:var(--red-text);">' + esc(String(t.duplicateFraudBlocked || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Failed Payment Alerts</span><strong>' + esc(String(t.failedPaymentsForwarded || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Proof Links / Follow-Ups</span><strong>' + esc(String(t.proofRequestsCount || 0)) + ' / ' + esc(String(t.proofFollowUpsSent || 0)) + '</strong></div>' +
+        '<div class="kv-row"><span>Fraud Lock DB</span><strong>' + esc(String((a.fraudLock && a.fraudLock.trackedUtrs) || 0)) + ' UTR · ' + esc(String((a.fraudLock && a.fraudLock.trackedImageHashes) || 0)) + ' SS</strong></div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:6px;">Top Proof Games Today: ' + topGames + '</div>';
+    }
+
+    async function sendDailyReportNow() {
+      try {
+        await api('/api/bot/analytics/send-report', { method: 'POST' });
+        showToast('Daily report aapke Telegram par bhej diya gaya!');
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    function renderOpsSettingsForm() {
+      const r = state.behaviorRules || {};
+      const mTog = document.getElementById('opsMaintenanceToggle');
+      const mMsg = document.getElementById('opsMaintenanceMsg');
+      const pTog = document.getElementById('opsProofFollowToggle');
+      const pMin = document.getElementById('opsProofFollowMin');
+      const rHr = document.getElementById('opsReportHour');
+      const rTog = document.getElementById('opsDailyReportToggle');
+      if (mTog) mTog.checked = Boolean(r.maintenanceMode);
+      if (mMsg) mMsg.value = r.maintenanceMessage || '';
+      if (pTog) pTog.checked = r.proofFollowUpEnabled !== false;
+      if (pMin) pMin.value = String(r.proofFollowUpDelayMinutes || 1.5);
+      if (rHr) rHr.value = String(typeof r.dailyReportHourIst === 'number' ? r.dailyReportHourIst : 22);
+      if (rTog) rTog.checked = r.dailyReportEnabled !== false;
+    }
+
+    async function saveOpsSettingsLive() {
+      try {
+        const res = await api('/api/bot/behavior', {
+          method: 'POST',
+          body: JSON.stringify({
+            maintenanceMode: Boolean(document.getElementById('opsMaintenanceToggle').checked),
+            maintenanceMessage: document.getElementById('opsMaintenanceMsg').value.trim(),
+            proofFollowUpEnabled: Boolean(document.getElementById('opsProofFollowToggle').checked),
+            proofFollowUpDelayMinutes: Number(document.getElementById('opsProofFollowMin').value || 1.5),
+            dailyReportHourIst: Number(document.getElementById('opsReportHour').value || 22),
+            dailyReportEnabled: Boolean(document.getElementById('opsDailyReportToggle').checked)
+          })
+        });
+        if (res && res.rules) state.behaviorRules = res.rules;
+        showToast('Ops & Maintenance settings live saved!');
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    function renderBanList() {
+      const box = document.getElementById('banListBox');
+      if (!box) return;
+      if (!state.banned.length) {
+        box.innerHTML = '<div style="color:var(--muted);padding:4px 0;">Abhi koi user permanently banned nahi hai.</div>';
+        return;
+      }
+      box.innerHTML = state.banned.map(u =>
+        '<div class="kv-row" style="align-items:center;">' +
+          '<div style="min-width:0;">' +
+            '<strong style="color:var(--ink);">' + esc(u.customerName || u.id) + '</strong> ' +
+            '<span class="mono" style="color:var(--muted);font-size:11px;">' + esc(u.customerHandle || u.id) + '</span>' +
+            (u.banNote ? '<div style="font-size:11px;color:var(--red-text);">' + esc(u.banNote) + '</div>' : '') +
+          '</div>' +
+          '<button type="button" class="btn btn-ghost btn-sm" onclick="unbanUser(' + esc(JSON.stringify(u.id)) + ')">Unban</button>' +
+        '</div>'
+      ).join('');
+    }
+
+    async function addPermanentBan() {
+      const id = (document.getElementById('banInputId').value || '').trim();
+      const note = (document.getElementById('banInputNote').value || '').trim();
+      if (!id) { showToast('Telegram numeric ID ya lead ID daalein.'); return; }
+      try {
+        await api('/api/bot/bans', { method: 'POST', body: JSON.stringify({ leadId: id, note }) });
+        document.getElementById('banInputId').value = '';
+        document.getElementById('banInputNote').value = '';
+        showToast('User permanently ban ho gaya.');
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    async function unbanUser(leadId) {
+      try {
+        await api('/api/bot/bans/' + encodeURIComponent(leadId), { method: 'DELETE' });
+        showToast('User unban ho gaya.');
+        refreshAll(false);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    function renderOfferCodesEditor() {
+      const box = document.getElementById('offerCodesEditor');
+      if (!box) return;
+      if (!state.offers.length) {
+        box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:4px 0;">Koi offer code nahi hai. "+ Add Code" dabao (e.g. SAVE50).</div>';
+        return;
+      }
+      box.innerHTML = state.offers.map((o, idx) =>
+        '<div style="border:1px solid var(--border);border-radius:10px;padding:8px;margin-bottom:8px;">' +
+          '<div class="grid-2" style="margin-bottom:6px;">' +
+            '<input type="text" placeholder="CODE (SAVE50)" value="' + esc(o.code || '') + '" oninput="state.offers[' + idx + '].code=this.value.toUpperCase()" />' +
+            '<input type="number" min="1" max="400" placeholder="Off ₹" value="' + esc(String(o.discountInr || 50)) + '" oninput="state.offers[' + idx + '].discountInr=Number(this.value||0)" />' +
+          '</div>' +
+          '<div class="grid-2" style="margin-bottom:6px;">' +
+            '<input type="date" value="' + esc(o.expiresAt || '') + '" oninput="state.offers[' + idx + '].expiresAt=this.value" />' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:12px;"><input type="checkbox" ' + (o.active !== false ? 'checked' : '') + ' onchange="state.offers[' + idx + '].active=this.checked" /> Active (Used: ' + esc(String(o.usedCount || 0)) + ')</label>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button type="button" class="btn btn-ghost btn-sm" style="flex:1;" onclick="insertOfferIntoBroadcast(' + idx + ')">Use in Broadcast</button>' +
+            '<button type="button" class="btn btn-danger btn-sm" onclick="state.offers.splice(' + idx + ',1);renderOfferCodesEditor()">Remove</button>' +
+          '</div>' +
+        '</div>'
+      ).join('');
+    }
+
+    function addOfferCodeRow() {
+      state.offers.push({ id: 'offer_' + Date.now(), code: '', discountInr: 50, maxUses: 0, usedCount: 0, expiresAt: '', active: true, note: '' });
+      renderOfferCodesEditor();
+    }
+
+    function insertOfferIntoBroadcast(idx) {
+      const o = state.offers[idx];
+      if (!o || !o.code) { showToast('Pehle offer code likho.'); return; }
+      const ta = document.getElementById('bcText');
+      if (ta) {
+        const snippet = '\\n\\nSpecial Offer Code: ' + o.code + ' (₹' + (o.discountInr || 0) + ' OFF)';
+        ta.value = (ta.value || '').trim() + snippet;
+        showToast(o.code + ' broadcast text me add ho gaya!');
+      }
+    }
+
+    async function saveOfferCodesLive() {
+      try {
+        const res = await api('/api/bot/offers', {
+          method: 'POST',
+          body: JSON.stringify({ offers: state.offers })
+        });
+        state.offers = res.offers || [];
+        renderOfferCodesEditor();
+        showToast('Offer codes live save ho gaye!');
+      } catch (err) {
+        showToast(err.message);
       }
     }
 

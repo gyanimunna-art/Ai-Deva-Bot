@@ -396,12 +396,32 @@ function StudioWorkspace() {
         try {
           const workspace = await loadOwnerBotWorkspace(nextUser.uid);
           if (workspace.config) {
-            setConfig(workspace.config);
+            let mergedConfig = workspace.config;
+            if (mergedConfig.profile.paymentSupportAdminHandle === undefined) {
+              try {
+                const srvRes = await authFetch('/api/bot/config');
+                if (srvRes.ok) {
+                  const srvCfg = (await srvRes.json()) as BotConfigPayload;
+                  if (srvCfg?.profile?.paymentSupportAdminHandle) {
+                    mergedConfig = {
+                      ...mergedConfig,
+                      profile: {
+                        ...mergedConfig.profile,
+                        paymentSupportAdminHandle: srvCfg.profile.paymentSupportAdminHandle,
+                      },
+                    };
+                  }
+                }
+              } catch {
+                // ignore
+              }
+            }
+            setConfig(mergedConfig);
             setHasUnsavedChanges(false);
             await authFetch('/api/bot/config', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(workspace.config),
+              body: JSON.stringify(mergedConfig),
             });
           } else {
             // Ensure botProfiles/{uid} exists on first sign-in so Telegram leads & settings sync to cloud immediately
